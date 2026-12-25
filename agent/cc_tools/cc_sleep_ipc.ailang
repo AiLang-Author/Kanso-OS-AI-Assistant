@@ -1,0 +1,260 @@
+// cc_sleep_ipc.ailang — blocking sleep IPC tool for Assistant.
+//
+// Socket: @assistant/Sleep
+// Input:  seconds (integer, 1-300)
+// Action: nanosleep for the requested duration, then return.
+//         Does NOT touch Pgmem — safe to call while agent daemons are running.
+//
+// Copyright 2026 Sean Collins, 2 Paws Machine and Engineering. MIT.
+
+LibraryImport.Arena
+LibraryImport.JSON
+LibraryImport.StringUtils
+LibraryImport.UtilArgs
+Import.Platform.IPC
+
+FixedPool.CCSleepSys {
+    "SYS_NANOSLEEP": Initialize=35
+    "SYS_POLL":      Initialize=7
+}
+
+FixedPool.CCSleepConst {
+    "SOCK_PATH": Initialize="@assistant/Sleep", CanChange=True
+    "BACKLOG":   Initialize=8
+    "MAX_SECS":  Initialize=300
+}
+
+FixedPool.CCSleepState {
+    "schema":    Initialize=0,  CanChange=True
+    "listen_fd": Initialize=-1, CanChange=True
+    "running":   Initialize=1,  CanChange=True
+}
+
+// Free a response built with JSON.Set*: the tags and the hash, not the
+// values. Set* stores the caller's pointers, so the values are borrowed.
+Function.Ipc_FreeShallow {
+    Input: obj: Address
+    Body: {
+        IfCondition EqualTo(obj, 0) ThenBlock: { ReturnValue(0) }
+        keys = SHash.Keys(obj)
+        count = Array.Size(keys)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            key = Array.Get(keys, i)
+            tagged = SHash.Lookup(obj, key)
+            IfCondition NotEqual(tagged, Arrays.NULL) ThenBlock: {
+                IfCondition NotEqual(tagged, 0) ThenBlock: { Deallocate(tagged, 16) }
+            }
+            i = Add(i, 1)
+        }
+        SHash.DestroyKeys(keys)
+        SHash.Destroy(obj)
+    }
+}
+
+
+// =============================================================================
+// CORE
+// =============================================================================
+
+Function.CCSleep_Sleep {
+    Input: seconds: Integer
+    Body: {
+        ts = Allocate(16)
+        WRMEM_64(ts, 0, seconds)
+        WRMEM_64(ts, 8, 0)
+        SystemCall(CCSleepSys.SYS_NANOSLEEP, ts, 0, 0, 0, 0)
+        Deallocate(ts, 16)
+    }
+}
+
+// =============================================================================
+// IPC LAYER
+// =============================================================================
+
+Function.CCSleep_BuildSchema {
+    Output: Address
+    Body: {
+        s = UtilArgs_NewSchema("Sleep", "Block for N seconds without touching Pgmem. Use this after spawning Agent tasks instead of Bash sleep or polling Pgmem in a loop.")
+        UtilArgs_AddField(s, "seconds", "integer", 1, "How many seconds to sleep (1-300)", "90")
+        ReturnValue(s)
+    }
+}
+
+Function.CCSleep_SendError {
+    Input: client_fd: Integer
+    Input: id: Address
+    Input: msg: Address
+    Body: {
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "result")
+        IfCondition NotEqual(id, 0) ThenBlock: { JSON.SetString(resp, "id", id) }
+        JSON.SetBool(resp, "ok", 0)
+        JSON.SetString(resp, "error", msg)
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Deallocate(wire, Add(StringLength(wire), 1))
+        Ipc_FreeShallow(resp)
+    }
+}
+
+Function.CCSleep_SendResult {
+    Input: client_fd: Integer
+    Input: id: Address
+    Input: content: Address
+    Body: {
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "result")
+        IfCondition NotEqual(id, 0) ThenBlock: { JSON.SetString(resp, "id", id) }
+        JSON.SetBool(resp, "ok", 1)
+        JSON.SetString(resp, "content", content)
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Deallocate(wire, Add(StringLength(wire), 1))
+        Ipc_FreeShallow(resp)
+    }
+}
+
+Function.CCSleep_SendSchema {
+    Input: client_fd: Integer
+    Body: {
+        schema_str = UtilArgs_ExportToolSchema(CCSleepState.schema)
+        parsed = ParseJSON(schema_str)
+        schema_obj = JSON.AsObject(parsed)
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "schema_response")
+        IfCondition NotEqual(schema_obj, 0) ThenBlock: { JSON.SetObject(resp, "schema", schema_obj) }
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Deallocate(wire, Add(StringLength(wire), 1))
+        Ipc_FreeShallow(resp)
+        JSON.Free(parsed)
+        IfCondition NotEqual(schema_str, 0) ThenBlock: {
+            Deallocate(schema_str, Add(StringLength(schema_str), 1))
+        }
+    }
+}
+
+Function.CCSleep_HandleRequest {
+    Input: client_fd: Integer
+    Input: raw: Address
+    Body: {
+        parsed = ParseJSON(raw)
+        IfCondition EqualTo(parsed, 0) ThenBlock: {
+            CCSleep_SendError(client_fd, 0, "invalid JSON")
+            ReturnValue(0)
+        }
+        obj = JSON.AsObject(parsed)
+        IfCondition EqualTo(obj, 0) ThenBlock: {
+            CCSleep_SendError(client_fd, 0, "not an object")
+            ReturnValue(0)
+        }
+
+        method = JSON.GetString(obj, "method")
+        id     = JSON.GetString(obj, "id")
+
+        IfCondition EqualTo(StringCompare(method, "schema"), 0) ThenBlock: {
+            CCSleep_SendSchema(client_fd)
+            ReturnValue(0)
+        }
+
+        args = JSON.GetObject(obj, "args")
+        IfCondition EqualTo(args, 0) ThenBlock: {
+            CCSleep_SendError(client_fd, id, "missing params")
+            ReturnValue(0)
+        }
+
+        validated = UtilArgs_ParseIPC(CCSleepState.schema, args)
+        IfCondition EqualTo(validated, 0) ThenBlock: {
+            CCSleep_SendError(client_fd, id, "missing required param: seconds")
+            ReturnValue(0)
+        }
+
+        secs_str = UtilArgs_GetString(validated, "seconds", "90")
+        secs = StringToNumber(secs_str)
+
+        IfCondition LessThan(secs, 1)                         ThenBlock: { secs = 1 }
+        IfCondition GreaterThan(secs, CCSleepConst.MAX_SECS)  ThenBlock: { secs = CCSleepConst.MAX_SECS }
+
+        CCSleep_Sleep(secs)
+
+        result = StringConcat("Slept ", NumberToString(secs))
+        result = StringConcat(result, " seconds.")
+        CCSleep_SendResult(client_fd, id, result)
+    }
+}
+
+// =============================================================================
+// MAIN
+// =============================================================================
+
+SubRoutine.Main {
+    CCSleepState.schema = CCSleep_BuildSchema()
+
+    fd = PlatformIPC_Listen(CCSleepConst.SOCK_PATH, CCSleepConst.BACKLOG)
+    IfCondition LessThan(fd, 0) ThenBlock: {
+        PrintMessage("[cc_sleep_ipc] listen failed\n")
+        Exit(1)
+    }
+
+    CCSleepState.listen_fd = fd
+    PrintMessage("[cc_sleep_ipc] listening on @assistant/Sleep\n")
+
+    // One persistent client (the host). Closing after the schema exchange
+    // left the host holding a dead fd, so the next Sleep call read EOF and
+    // reported "tool crashed or connection lost". Extra accepts are one-shot.
+    WhileLoop EqualTo(CCSleepState.running, 1) {
+        client_fd = PlatformIPC_Accept(CCSleepState.listen_fd)
+        IfCondition GreaterEqual(client_fd, 0) ThenBlock: {
+            done = 0
+            pfd = Allocate(16)
+            WhileLoop EqualTo(done, 0) {
+                WRMEM_32(pfd, client_fd)
+                WRMEM_8(pfd, 4, 1)
+                WRMEM_8(pfd, 5, 0)
+                WRMEM_8(pfd, 6, 0)
+                WRMEM_8(pfd, 7, 0)
+                WRMEM_32(pfd, 8, CCSleepState.listen_fd)
+                WRMEM_8(pfd, 12, 1)
+                WRMEM_8(pfd, 13, 0)
+                WRMEM_8(pfd, 14, 0)
+                WRMEM_8(pfd, 15, 0)
+                SystemCall(CCSleepSys.SYS_POLL, pfd, 2, -1, 0, 0)
+                rev_listen = RDMEM_8(pfd, 14)
+                rev_client = RDMEM_8(pfd, 6)
+                IfCondition NotEqual(rev_listen, 0) ThenBlock: {
+                    new_fd = PlatformIPC_Accept(CCSleepState.listen_fd)
+                    IfCondition GreaterEqual(new_fd, 0) ThenBlock: {
+                        PlatformIPC_SetRecvTimeout(new_fd, 10000)
+                        mcp_req = PlatformIPC_RecvMsg(new_fd)
+                        IfCondition NotEqual(mcp_req, 0) ThenBlock: {
+                            IfCondition NotEqual(mcp_req, -1) ThenBlock: {
+                                CCSleep_HandleRequest(new_fd, mcp_req)
+                                Deallocate(mcp_req, Add(StringLength(mcp_req), 1))
+                            }
+                        }
+                        PlatformIPC_Close(new_fd)
+                    }
+                }
+                IfCondition NotEqual(rev_client, 0) ThenBlock: {
+                    req = PlatformIPC_RecvMsg(client_fd)
+                    IfCondition EqualTo(req, 0) ThenBlock: { done = 1 }
+                    IfCondition NotEqual(req, 0) ThenBlock: {
+                        IfCondition NotEqual(req, -1) ThenBlock: {
+                            CCSleep_HandleRequest(client_fd, req)
+                            Deallocate(req, Add(StringLength(req), 1))
+                        }
+                    }
+                }
+            }
+            Deallocate(pfd, 16)
+            IfCondition NotEqual(client_fd, CCSleepState.listen_fd) ThenBlock: {
+                PlatformIPC_Close(client_fd)
+            }
+        }
+    }
+
+    PlatformIPC_Close(CCSleepState.listen_fd)
+}
+
+RunTask(Main)

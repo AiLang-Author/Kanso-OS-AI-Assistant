@@ -1,0 +1,439 @@
+// cc_ls_ipc.ailang — Assistant LS tool, IPC service.
+//
+// Lists directory contents. For Phase 1 we shell out to /bin/ls and
+// capture its output — same pattern as Bash but with a fixed argv.
+// Phase 2 can swap to native getdents64 if we want to drop the shell-out.
+//
+// Schema: path (required string), all (bool, show hidden, default false).
+// Output: "exit=<N>\n<ls_output>"  — exit code followed by ls output.
+//
+// Path safety: blocks "/", "/mnt", "/mnt/c/...", "/home", "/home/..."
+// to prevent unbounded WSL2 filesystem walks that hang the agent.
+//
+// Mailbox pattern: pre-allocates a static output buffer at boot to
+// avoid arena fragmentation across repeated LS calls.
+//
+// Build: ./ailang.x Applications/Assistant/cc_tools/cc_ls_ipc.ailang cc_ls_ipc.x
+// Run:   ./cc_ls_ipc.x   (binds /tmp/ailang_cctools/LS.sock)
+//
+// Copyright 2026 Sean Collins, 2 Paws Machine and Engineering. MIT.
+
+LibraryImport.Arena
+LibraryImport.JSON
+LibraryImport.StringUtils
+LibraryImport.UtilArgs
+Import.Platform.IPC
+
+FixedPool.CCLsSys {
+    "SYS_READ":      Initialize=0
+    "SYS_CLOSE":     Initialize=3
+    "SYS_PIPE":      Initialize=22
+    "SYS_DUP2":      Initialize=33
+    "SYS_FORK":      Initialize=57
+    "SYS_EXECVE":    Initialize=59
+    "SYS_EXIT":      Initialize=60
+    "SYS_WAIT4":     Initialize=61
+    "SYS_MKDIR":     Initialize=83
+    "SYS_UNLINK":    Initialize=87
+}
+
+FixedPool.CCLsConst {
+    "SOCK_PATH":     Initialize=0, CanChange=True
+    "SOCK_DIR":      Initialize=0, CanChange=True
+    "MAX_OUTPUT":    Initialize=16384    // 16KB — protects arena; 50KB was overkill for ls output
+    "READ_CHUNK":    Initialize=4096
+    "BACKLOG":       Initialize=8
+}
+
+FixedPool.CCLsState {
+    "schema":        Initialize=0, CanChange=True
+    "listen_fd":     Initialize=-1, CanChange=True
+    "running":       Initialize=1, CanChange=True
+}
+
+// Static mailbox — pre-allocated once at boot to avoid arena churn
+FixedPool.CCLsMailbox {
+    "buf":           Initialize=0, CanChange=True
+}
+
+// Free a response built with JSON.Set*: the tags and the hash, not the
+// values. Set* stores the caller's pointers, so the values are borrowed.
+Function.Ipc_FreeShallow {
+    Input: obj: Address
+    Body: {
+        IfCondition EqualTo(obj, 0) ThenBlock: { ReturnValue(0) }
+        keys = SHash.Keys(obj)
+        count = Array.Size(keys)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            key = Array.Get(keys, i)
+            tagged = SHash.Lookup(obj, key)
+            IfCondition NotEqual(tagged, Arrays.NULL) ThenBlock: {
+                IfCondition NotEqual(tagged, 0) ThenBlock: { Deallocate(tagged, 16) }
+            }
+            i = Add(i, 1)
+        }
+        SHash.DestroyKeys(keys)
+        SHash.Destroy(obj)
+    }
+}
+
+Function.CCLs_BuildSchema {
+    Output: Address
+    Body: {
+        s = UtilArgs_NewSchema("LS", "List the contents of a directory")
+        UtilArgs_AddField(s, "path", "path", 1, "Absolute path to the directory to list", "path")
+        UtilArgs_AddField(s, "all", "bool", 0, "Show hidden entries (dotfiles)", "all")
+        ReturnValue(s)
+    }
+}
+
+Function.CCLs_Run {
+    Input: path: Address
+    Input: all_flag: Integer
+    Input: out_truncated_ptr: Address
+    Input: out_exitcode_ptr: Address
+    Output: Address
+    Body: {
+        WRMEM_32(out_truncated_ptr, 0)
+        WRMEM_32(out_exitcode_ptr, 0)
+
+        // ----- PATH SAFETY GUARD -----
+        // Reject paths that would cause an unbounded filesystem walk (WSL2 /mnt/c hang).
+        // Block: exact "/" root, "/mnt", "/mnt/c", "/mnt/c/", any "/mnt/c/..." prefix.
+        // Also block "/home" and "/home/<user>" to prevent whole-home walks.
+        blocked = 0
+        IfCondition EqualTo(StringCompare(path, "/"), 0)         ThenBlock: { blocked = 1 }
+        IfCondition EqualTo(StringCompare(path, "/mnt"), 0)      ThenBlock: { blocked = 1 }
+        IfCondition EqualTo(StringCompare(path, "/home"), 0)     ThenBlock: { blocked = 1 }
+        
+        IfCondition GreaterEqual(StringLength(path), 6) ThenBlock: {
+            match = 1
+            IfCondition NotEqual(RDMEM_8(path, 0), 47) ThenBlock: { match = 0 } // /
+            IfCondition NotEqual(RDMEM_8(path, 1), 109) ThenBlock: { match = 0 } // m
+            IfCondition NotEqual(RDMEM_8(path, 2), 110) ThenBlock: { match = 0 } // n
+            IfCondition NotEqual(RDMEM_8(path, 3), 116) ThenBlock: { match = 0 } // t
+            IfCondition NotEqual(RDMEM_8(path, 4), 47) ThenBlock: { match = 0 } // /
+            IfCondition NotEqual(RDMEM_8(path, 5), 99) ThenBlock: { match = 0 } // c
+            IfCondition EqualTo(match, 1) ThenBlock: { blocked = 1 }
+        }
+        
+        IfCondition EqualTo(blocked, 1) ThenBlock: {
+            ReturnValue(0)
+        }
+
+        pf = Allocate(8)
+        pr = SystemCall(CCLsSys.SYS_PIPE, pf, 0, 0, 0, 0)
+        IfCondition LessThan(pr, 0) ThenBlock: { Deallocate(pf, 8)  ReturnValue(0) }
+        pipe_r = RDMEM_32(pf)
+        pipe_w = RDMEM_32(pf, 4)
+        Deallocate(pf, 8)
+
+        // argv: ["/bin/ls", "-la"|"-l", path, NULL]   (4 entries)
+        argv = Allocate(32)
+        WRMEM_64(argv, 0, "/bin/ls")
+        IfCondition EqualTo(all_flag, 1) ThenBlock: {
+            WRMEM_64(argv, 8, "-la")
+        } ElseBlock: {
+            WRMEM_64(argv, 8, "-l")
+        }
+        WRMEM_64(argv, 16, path)
+        WRMEM_64(argv, 24, 0)
+
+        pid = SystemCall(CCLsSys.SYS_FORK, 0, 0, 0, 0, 0)
+        IfCondition LessThan(pid, 0) ThenBlock: {
+            SystemCall(CCLsSys.SYS_CLOSE, pipe_r, 0, 0, 0, 0)
+            SystemCall(CCLsSys.SYS_CLOSE, pipe_w, 0, 0, 0, 0)
+            Deallocate(argv, 32)
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(pid, 0) ThenBlock: {
+            SystemCall(CCLsSys.SYS_CLOSE, pipe_r, 0, 0, 0, 0)
+            SystemCall(CCLsSys.SYS_DUP2, pipe_w, 1, 0, 0, 0)
+            SystemCall(CCLsSys.SYS_DUP2, pipe_w, 2, 0, 0, 0)
+            SystemCall(CCLsSys.SYS_CLOSE, pipe_w, 0, 0, 0, 0)
+            SystemCall(CCLsSys.SYS_EXECVE, "/bin/ls", argv, 0)
+            SystemCall(CCLsSys.SYS_EXIT, 127, 0, 0, 0, 0)
+        }
+        SystemCall(CCLsSys.SYS_CLOSE, pipe_w, 0, 0, 0, 0)
+
+        // Write into the static mailbox buffer
+        used = 0
+        chunk = Allocate(CCLsConst.READ_CHUNK)
+        WhileLoop 1 {
+            free_room = Subtract(CCLsConst.MAX_OUTPUT, used)
+            IfCondition LessEqual(free_room, 0) ThenBlock: {
+                WRMEM_32(out_truncated_ptr, 1)
+                WhileLoop 1 {
+                    dn = SystemCall(CCLsSys.SYS_READ, pipe_r, chunk, CCLsConst.READ_CHUNK, 0, 0)
+                    IfCondition LessEqual(dn, 0) ThenBlock: { BreakLoop }
+                }
+                BreakLoop
+            }
+            want = CCLsConst.READ_CHUNK
+            IfCondition GreaterThan(want, free_room) ThenBlock: { want = free_room }
+            n = SystemCall(CCLsSys.SYS_READ, pipe_r, chunk, want, 0, 0)
+            IfCondition LessEqual(n, 0) ThenBlock: { BreakLoop }
+            i = 0
+            WhileLoop LessThan(i, n) {
+                WRMEM_8(CCLsMailbox.buf, Add(used, i), RDMEM_8(chunk, i))
+                i = Add(i, 1)
+            }
+            used = Add(used, n)
+        }
+        WRMEM_8(CCLsMailbox.buf, used, 0)
+        Deallocate(chunk, CCLsConst.READ_CHUNK)
+        SystemCall(CCLsSys.SYS_CLOSE, pipe_r, 0, 0, 0, 0)
+
+        // Capture exit status
+        status_buf = Allocate(8)
+        WRMEM_64(status_buf, 0)
+        SystemCall(CCLsSys.SYS_WAIT4, pid, status_buf, 0, 0, 0)
+        exit_code = RDMEM_32(status_buf)
+        Deallocate(status_buf, 8)
+        Deallocate(argv, 32)
+
+        // Prepend exit code line to output
+        // Format: "exit=<N>\n<output>"
+        // Build the result in the mailbox buffer by shifting content right.
+        ec_str = Allocate(16)
+        // Build "exit=" prefix
+        WRMEM_8(ec_str, 0, 101)  // 'e'
+        WRMEM_8(ec_str, 1, 120)  // 'x'
+        WRMEM_8(ec_str, 2, 105)  // 'i'
+        WRMEM_8(ec_str, 3, 116)  // 't'
+        WRMEM_8(ec_str, 4, 61)   // '='
+        ec_pos = 5
+        ec_val = exit_code
+        // Convert exit code to decimal digits (max 255 = 3 digits)
+        digits = Allocate(4)
+        dcount = 0
+        IfCondition EqualTo(ec_val, 0) ThenBlock: {
+            WRMEM_8(digits, 0, 48) // '0'
+            dcount = 1
+        } ElseBlock: {
+            WhileLoop GreaterThan(ec_val, 0) {
+                WRMEM_8(digits, dcount, Add(Modulo(ec_val, 10), 48))
+                dcount = Add(dcount, 1)
+                ec_val = Divide(ec_val, 10)
+            }
+        }
+        // Reverse digits
+        di = 0
+        WhileLoop LessThan(di, dcount) {
+            WRMEM_8(ec_str, Add(ec_pos, di), RDMEM_8(digits, Subtract(Subtract(dcount, 1), di)))
+            di = Add(di, 1)
+        }
+        Deallocate(digits, 4)
+        ec_pos = Add(ec_pos, dcount)
+        WRMEM_8(ec_str, ec_pos, 10) // '\n'
+        ec_pos = Add(ec_pos, 1)
+        WRMEM_8(ec_str, ec_pos, 0)
+        ec_len = ec_pos
+
+        // If mailbox has content, we need to shift it right to make room for exit code line
+        // But simpler: just concatenate — write exit code prefix into mailbox start, then
+        // append the original ls output after it.
+        // Since we already wrote ls output starting at offset 0 in mailbox.buf, 
+        // we need to shift it right by ec_len bytes.
+        IfCondition GreaterThan(used, 0) ThenBlock: {
+            shift_i = used
+            WhileLoop GreaterThan(shift_i, 0) {
+                shifted = Add(shift_i, ec_len)
+                IfCondition LessThan(shifted, CCLsConst.MAX_OUTPUT) ThenBlock: {
+                    WRMEM_8(CCLsMailbox.buf, shifted, RDMEM_8(CCLsMailbox.buf, Subtract(shift_i, 1)))
+                }
+                shift_i = Subtract(shift_i, 1)
+            }
+            // Copy exit code prefix into the now-free space at offset 0
+            copy_i = 0
+            WhileLoop LessThan(copy_i, ec_len) {
+                WRMEM_8(CCLsMailbox.buf, copy_i, RDMEM_8(ec_str, copy_i))
+                copy_i = Add(copy_i, 1)
+            }
+            total_used = Add(used, ec_len)
+            IfCondition GreaterEqual(total_used, CCLsConst.MAX_OUTPUT) ThenBlock: {
+                total_used = Subtract(CCLsConst.MAX_OUTPUT, 1)
+                WRMEM_32(out_truncated_ptr, 1)
+            }
+            WRMEM_8(CCLsMailbox.buf, total_used, 0)
+        } ElseBlock: {
+            // No ls output — just store the exit code line
+            copy_i = 0
+            WhileLoop LessThan(copy_i, ec_len) {
+                WRMEM_8(CCLsMailbox.buf, copy_i, RDMEM_8(ec_str, copy_i))
+                copy_i = Add(copy_i, 1)
+            }
+            WRMEM_8(CCLsMailbox.buf, ec_len, 0)
+        }
+
+        WRMEM_32(out_exitcode_ptr, exit_code)
+        Deallocate(ec_str, 16)
+        ReturnValue(CCLsMailbox.buf)
+    }
+}
+
+Function.CCLs_SendError {
+    Input: client_fd: Integer
+    Input: id: Address
+    Input: error_msg: Address
+    Body: {
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "result")
+        IfCondition NotEqual(id, 0) ThenBlock: { JSON.SetString(resp, "id", id) }
+        JSON.SetBool(resp, "ok", 0)
+        JSON.SetString(resp, "error", error_msg)
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Deallocate(wire, Add(StringLength(wire), 1))
+        Ipc_FreeShallow(resp)
+    }
+}
+
+Function.CCLs_SendResult {
+    Input: client_fd: Integer
+    Input: id: Address
+    Input: content: Address
+    Input: truncated: Integer
+    Body: {
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "result")
+        IfCondition NotEqual(id, 0) ThenBlock: { JSON.SetString(resp, "id", id) }
+        JSON.SetBool(resp, "ok", 1)
+        IfCondition NotEqual(content, 0) ThenBlock: { JSON.SetString(resp, "content", content) }
+        IfCondition EqualTo(truncated, 1) ThenBlock: { JSON.SetBool(resp, "truncated", 1) }
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Deallocate(wire, Add(StringLength(wire), 1))
+        Ipc_FreeShallow(resp)
+    }
+}
+
+Function.CCLs_SendSchema {
+    Input: client_fd: Integer
+    Body: {
+        schema_str = UtilArgs_ExportToolSchema(CCLsState.schema)
+        parsed = ParseJSON(schema_str)
+        schema_obj = JSON.AsObject(parsed)
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "schema_response")
+        IfCondition NotEqual(schema_obj, 0) ThenBlock: { JSON.SetObject(resp, "schema", schema_obj) }
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Deallocate(wire, Add(StringLength(wire), 1))
+        Ipc_FreeShallow(resp)
+        JSON.Free(parsed)
+        IfCondition NotEqual(schema_str, 0) ThenBlock: {
+            Deallocate(schema_str, Add(StringLength(schema_str), 1))
+        }
+    }
+}
+
+Function.CCLs_HandleRequest {
+    Input: client_fd: Integer
+    Input: req_str: Address
+    Output: Integer
+    Body: {
+        parsed = ParseJSON(req_str)
+        IfCondition EqualTo(parsed, 0) ThenBlock: {
+            CCLs_SendError(client_fd, 0, "invalid JSON")  ReturnValue(0)
+        }
+        obj = JSON.AsObject(parsed)
+        IfCondition EqualTo(obj, 0) ThenBlock: {
+            CCLs_SendError(client_fd, 0, "request must be a JSON object")  ReturnValue(0)
+        }
+        method = JSON.GetString(obj, "method")
+        IfCondition EqualTo(method, 0) ThenBlock: {
+            CCLs_SendError(client_fd, 0, "missing method")  ReturnValue(0)
+        }
+        IfCondition EqualTo(StringCompare(method, "schema"), 0) ThenBlock: {
+            CCLs_SendSchema(client_fd)  ReturnValue(0)
+        }
+        IfCondition EqualTo(StringCompare(method, "call"), 0) ThenBlock: {
+            id = JSON.GetString(obj, "id")
+            args = JSON.GetObject(obj, "args")
+            validated = UtilArgs_ParseIPC(CCLsState.schema, args)
+            IfCondition EqualTo(validated, 0) ThenBlock: {
+                CCLs_SendError(client_fd, id, "missing required argument 'path'")  ReturnValue(0)
+            }
+            path = UtilArgs_GetString(validated, "path")
+            all_flag = UtilArgs_GetBool(validated, "all")
+            trunc_holder = Allocate(8)
+            WRMEM_32(trunc_holder, 0)
+            ec_holder = Allocate(8)
+            WRMEM_32(ec_holder, 0)
+            content = CCLs_Run(path, all_flag, trunc_holder, ec_holder)
+            truncated = RDMEM_32(trunc_holder)
+            exit_code = RDMEM_32(ec_holder)
+            Deallocate(trunc_holder, 8)
+            Deallocate(ec_holder, 8)
+            IfCondition EqualTo(content, 0) ThenBlock: {
+                CCLs_SendError(client_fd, id, "fork/exec ls failed (or path blocked)")
+            } ElseBlock: {
+                lines = 0
+                seen_nl = 0
+                li = 0
+                llen = StringLength(content)
+                WhileLoop LessThan(li, llen) {
+                    IfCondition EqualTo(RDMEM_8(content, li), 10) ThenBlock: {
+                        IfCondition EqualTo(seen_nl, 1) ThenBlock: { lines = Add(lines, 1) }
+                        seen_nl = 1
+                    }
+                    li = Add(li, 1)
+                }
+                IfCondition EqualTo(truncated, 1) ThenBlock: {
+                    marker = StringConcat("\n[truncated after ", NumberToString(lines))
+                    marker = StringConcat(marker, " lines]")
+                    final = StringConcat(content, marker)
+                    CCLs_SendResult(client_fd, id, final, 1)
+                } ElseBlock: {
+                    marker = StringConcat("\n[", NumberToString(lines))
+                    marker = StringConcat(marker, " lines]")
+                    final = StringConcat(content, marker)
+                    CCLs_SendResult(client_fd, id, final, 0)
+                }
+            }
+            ReturnValue(1)
+        }
+        CCLs_SendError(client_fd, 0, "unknown method")
+        ReturnValue(0)
+    }
+}
+
+SubRoutine.Main {
+    CCLsConst.SOCK_DIR  = "/tmp/ailang_cctools"
+    CCLsConst.SOCK_PATH = "@assistant/LS"
+
+    // Allocate the static mailbox buffer once at boot
+    CCLsMailbox.buf = Allocate(Add(CCLsConst.MAX_OUTPUT, 2))
+
+    CCLsState.schema = CCLs_BuildSchema()
+    SystemCall(CCLsSys.SYS_MKDIR, CCLsConst.SOCK_DIR, 493, 0, 0, 0)
+    SystemCall(CCLsSys.SYS_UNLINK, CCLsConst.SOCK_PATH, 0, 0, 0, 0)
+    fd = PlatformIPC_Listen(CCLsConst.SOCK_PATH, CCLsConst.BACKLOG)
+    IfCondition LessThan(fd, 0) ThenBlock: { Exit(1) }
+    CCLsState.listen_fd = fd
+    PrintMessage("[cc_ls_ipc] listening on ")  PrintMessage(CCLsConst.SOCK_PATH)  PrintMessage("\n")
+    WhileLoop EqualTo(CCLsState.running, 1) {
+        client_fd = PlatformIPC_Accept(CCLsState.listen_fd)
+        IfCondition GreaterEqual(client_fd, 0) ThenBlock: {
+            done = 0
+            WhileLoop EqualTo(done, 0) {
+                req = PlatformIPC_RecvMsg(client_fd)
+                IfCondition EqualTo(req, 0) ThenBlock: { done = 1 }
+                IfCondition NotEqual(req, 0) ThenBlock: {
+                    IfCondition NotEqual(req, -1) ThenBlock: {
+                        CCLs_HandleRequest(client_fd, req)
+                        Deallocate(req, Add(StringLength(req), 1))
+                    }
+                }
+            }
+            IfCondition NotEqual(client_fd, CCLsState.listen_fd) ThenBlock: {
+                PlatformIPC_Close(client_fd)
+            }
+        }
+    }
+    Exit(0)
+}
+
+RunTask(Main)

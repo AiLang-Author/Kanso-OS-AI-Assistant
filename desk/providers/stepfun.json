@@ -1,0 +1,29 @@
+{
+  "name": "StepFun",
+  "backend": "openai",
+  "base_url": "https://api.stepfun.com/v1",
+  "api_path": "/chat/completions",
+  "models_endpoint": "/models",
+  "auth": "bearer",
+  "key_env": "STEPFUN_API_KEY",
+  "key_hint": "stepfun",
+  "tier": 2,
+  "models": [
+    {
+      "id": "step-5-preview",
+      "display": "Step 5 Preview"
+    },
+    {
+      "id": "step-3.7-flash",
+      "display": "Step 3.7 Flash"
+    },
+    {
+      "id": "step-3.5-flash",
+      "display": "Step 3.5 Flash"
+    }
+  ],
+  "default_model": "step-5-preview",
+  "source": "catalog",
+  "fetched_at": "2026-11-06T01:26:24Z",
+  "note": "no STEPFUN_API_KEY set \u2014 models.dev catalog"
+}

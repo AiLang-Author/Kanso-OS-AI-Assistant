@@ -1,0 +1,29 @@
+{
+  "name": "Xiaomi",
+  "backend": "openai",
+  "base_url": "https://api.xiaomimimo.com/v1",
+  "api_path": "/chat/completions",
+  "models_endpoint": "/models",
+  "auth": "bearer",
+  "key_env": "XIAOMI_API_KEY",
+  "key_hint": "xiaomi",
+  "tier": 2,
+  "models": [
+    {
+      "id": "mimo-v2.6-flash",
+      "display": "MiMo-V2.6-Flash"
+    },
+    {
+      "id": "mimo-v2.6-pro",
+      "display": "MiMo-V2.6-Pro"
+    },
+    {
+      "id": "mimo-v2.6-pro-ultraspeed",
+      "display": "MiMo-V2.6-Pro-UltraSpeed"
+    }
+  ],
+  "default_model": "mimo-v2.6-pro",
+  "source": "catalog",
+  "fetched_at": "2026-11-06T01:26:24Z",
+  "note": "no XIAOMI_API_KEY set \u2014 models.dev catalog"
+}

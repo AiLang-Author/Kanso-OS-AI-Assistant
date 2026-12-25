@@ -1,0 +1,41 @@
+{
+  "name": "Meta",
+  "backend": "openai",
+  "base_url": "https://api.meta.ai/v1",
+  "api_path": "/chat/completions",
+  "models_endpoint": "/models",
+  "auth": "bearer",
+  "key_env": "META_MODEL_API_KEY",
+  "key_hint": "meta",
+  "tier": 2,
+  "models": [
+    {
+      "id": "muse-wonder-1.0",
+      "display": "Muse Wonder"
+    },
+    {
+      "id": "muse-spark-1.3",
+      "display": "Muse Spark 1.3"
+    },
+    {
+      "id": "muse-spark-1.3-contributor",
+      "display": "Muse Spark 1.3 Contributor"
+    },
+    {
+      "id": "muse-spark-1.2-contributor",
+      "display": "Muse Spark 1.2 Contributor"
+    },
+    {
+      "id": "muse-spark-1.2",
+      "display": "Muse Spark 1.2"
+    },
+    {
+      "id": "muse-spark-1.1",
+      "display": "Muse Spark 1.1"
+    }
+  ],
+  "default_model": "muse-wonder-1.0",
+  "source": "catalog",
+  "fetched_at": "2026-11-06T01:26:24Z",
+  "note": "no META_MODEL_API_KEY set \u2014 models.dev catalog"
+}

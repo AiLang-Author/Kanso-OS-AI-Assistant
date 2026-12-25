@@ -1,0 +1,1773 @@
+// cc_ailang_lsp_ipc.ailang — AILang LSP analysis IPC daemon for Assistant.
+//
+// Forked from standalone ailang_lsp.ailang. Now a proper cc_tool IPC daemon:
+// loads source, resolves imports, lexes, parses, walks AST for symbols/calls,
+// runs semantic checks (LSPCheck), and runs Analyzer1+2+3 static analysis.
+// Returns JSON with diagnostics, symbols, calls, and imports.
+//
+// Socket: @assistant/AilangLSP
+// Schema:
+//   source (required): absolute path to .ailang source file
+//
+// Response JSON:
+//   { "ok": bool, "file": "<path>", "symbols": [...], "calls": [...],
+//     "imports": [...], "diagnostics": [...] }
+//
+// Copyright 2026 Sean Collins, 2 Paws Machine and Engineering. MIT.
+
+LibraryImport.Arrays
+LibraryImport.JSON
+LibraryImport.Arena
+LibraryImport.StringUtils
+LibraryImport.UtilArgs
+Import.Platform.IPC
+
+// Frontend
+LibraryImport.Compiler.Frontend.Lexer.CLexerMain
+LibraryImport.Compiler.Frontend.Parser.CParserMain
+LibraryImport.Compiler.Frontend.AST.CASTTypes
+LibraryImport.Compiler.Frontend.AST.CASTCore
+LibraryImport.Compiler.Frontend.AST.CASTNodes
+LibraryImport.Analyzer
+LibraryImport.Analyzer2
+LibraryImport.Analyzer3
+LibraryImport.Compiler.Import.CFileMap
+LibraryImport.Compiler.Import.CAutoImport
+LibraryImport.Compiler.Import.CCoreRegistry
+LibraryImport.Compiler.Import.CImportResolver
+
+// =============================================================================
+// SYS CALL CONSTANTS
+// =============================================================================
+FixedPool.LSPSys {
+    "SYS_READ":   Initialize=0
+    "SYS_OPEN":   Initialize=2
+    "SYS_CLOSE":  Initialize=3
+    "SYS_MKDIR":  Initialize=83
+}
+
+// =============================================================================
+// TOOL CONSTANTS
+// =============================================================================
+FixedPool.LSPConst {
+    "SOCK_PATH": Initialize="@assistant/AilangLSP", CanChange=True
+    "BACKLOG":   Initialize=8
+}
+
+// =============================================================================
+// TOOL STATE (daemon lifetime)
+// =============================================================================
+FixedPool.LSPState {
+    "schema":    Initialize=0,  CanChange=True
+    "listen_fd": Initialize=-1, CanChange=True
+    "running":   Initialize=1,  CanChange=True
+}
+
+// =============================================================================
+// PER-REQUEST STATE (reset between requests)
+// =============================================================================
+FixedPool.LSP {
+    "filename":   Initialize=0, CanChange=True
+    "source":     Initialize=0, CanChange=True
+    "source_len": Initialize=0, CanChange=True
+    "ast":        Initialize=0, CanChange=True
+}
+
+// Free a response built with JSON.Set*: the tags and the hash, not the
+// values. Set* stores the caller's pointers, so the values are borrowed.
+Function.Ipc_FreeShallow {
+    Input: obj: Address
+    Body: {
+        IfCondition EqualTo(obj, 0) ThenBlock: { ReturnValue(0) }
+        keys = SHash.Keys(obj)
+        count = Array.Size(keys)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            key = Array.Get(keys, i)
+            tagged = SHash.Lookup(obj, key)
+            IfCondition NotEqual(tagged, Arrays.NULL) ThenBlock: {
+                IfCondition NotEqual(tagged, 0) ThenBlock: { Deallocate(tagged, 16) }
+            }
+            i = Add(i, 1)
+        }
+        SHash.DestroyKeys(keys)
+        SHash.Destroy(obj)
+    }
+}
+
+
+// =============================================================================
+// FILE I/O
+// =============================================================================
+Function.LSP_IO_Open {
+    Input: filename: Address
+    Input: flags: Integer
+    Output: Integer
+    Body: {
+        fd = SystemCall(LSPSys.SYS_OPEN, filename, flags, 420)
+        ReturnValue(fd)
+    }
+}
+
+Function.LSP_IO_Close {
+    Input: fd: Integer
+    Output: Integer
+    Body: {
+        result = SystemCall(LSPSys.SYS_CLOSE, fd)
+        ReturnValue(result)
+    }
+}
+
+Function.LSP_IO_Read {
+    Input: fd: Integer
+    Input: buffer: Address
+    Input: count: Integer
+    Output: Integer
+    Body: {
+        bytes_read = SystemCall(LSPSys.SYS_READ, fd, buffer, count)
+        ReturnValue(bytes_read)
+    }
+}
+
+Function.LSP_IO_GetFileSize {
+    Input: fd: Integer
+    Output: Integer
+    Body: {
+        curr = SystemCall(8, fd, 0, 1)
+        end  = SystemCall(8, fd, 0, 2)
+        SystemCall(8, fd, curr, 0)
+        ReturnValue(end)
+    }
+}
+
+Function.LSP_LoadFile {
+    Input: filename: Address
+    Output: Integer
+    Body: {
+        fd = LSP_IO_Open(filename, 0)
+        IfCondition LessThan(fd, 0) ThenBlock: { ReturnValue(0) }
+        
+        size = LSP_IO_GetFileSize(fd)
+        IfCondition LessEqual(size, 0) ThenBlock: {
+            LSP_IO_Close(fd)
+            ReturnValue(0)
+        }
+        
+        buffer = Allocate(Add(size, 1))
+        bytes_read = LSP_IO_Read(fd, buffer, size)
+        LSP_IO_Close(fd)
+        
+        IfCondition LessEqual(bytes_read, 0) ThenBlock: {
+            Deallocate(buffer, Add(size, 1))
+            ReturnValue(0)
+        }
+        
+        WRMEM_8(buffer, bytes_read, 0)
+        LSP.source = buffer
+        LSP.source_len = bytes_read
+        ReturnValue(1)
+    }
+}
+
+// =============================================================================
+// OUTPUT TYPE NAMES
+// Output: stores a type code (AST.TYPE_INTEGER = 950) or a TYPE_CUSTOM
+// node in data1, not a string. EscapeString / StringCompare on that
+// code SIGSEGV and the daemon dies mid-request.
+// =============================================================================
+Function.LSP_TypeName {
+    Input: type_value: Integer
+    Output: Address
+    Body: {
+        IfCondition EqualTo(type_value, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(type_value, AST.TYPE_INTEGER) ThenBlock: { ReturnValue("Integer") }
+        IfCondition EqualTo(type_value, AST.TYPE_ADDRESS) ThenBlock: { ReturnValue("Address") }
+        IfCondition EqualTo(type_value, AST.TYPE_TEXT) ThenBlock: { ReturnValue("Text") }
+        IfCondition EqualTo(type_value, AST.TYPE_BOOLEAN) ThenBlock: { ReturnValue("Boolean") }
+        IfCondition EqualTo(type_value, AST.TYPE_VOID) ThenBlock: { ReturnValue("Void") }
+        IfCondition EqualTo(type_value, AST.TYPE_ANY) ThenBlock: { ReturnValue("Any") }
+        IfCondition EqualTo(type_value, AST.TYPE_BYTE) ThenBlock: { ReturnValue("Byte") }
+        IfCondition EqualTo(type_value, AST.TYPE_FLOAT) ThenBlock: { ReturnValue("Float") }
+        IfCondition EqualTo(type_value, AST.TYPE_DOUBLE) ThenBlock: { ReturnValue("Double") }
+        IfCondition GreaterThan(type_value, 4000000) ThenBlock: {
+            custom_type = AST_GetType(type_value)
+            IfCondition EqualTo(custom_type, AST.TYPE_CUSTOM) ThenBlock: {
+                custom_name = AST_GetData1(type_value)
+                ReturnValue(custom_name)
+            }
+        }
+        ReturnValue("Any")
+    }
+}
+
+Function.LSP_IsText {
+    Input: value: Integer
+    Output: Integer
+    Body: {
+        IfCondition GreaterThan(value, 4000000) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// =============================================================================
+// AST WALKER FOR SYMBOLS + CALLS
+// =============================================================================
+Function.LSP_WalkAST {
+    Input: node: Address
+    Input: symbols_array: Address
+    Input: calls_array: Address
+    Input: current_scope: Address
+    Body: {
+        IfCondition EqualTo(node, 0) ThenBlock: { ReturnValue(0) }
+        
+        type = AST_GetType(node)
+        next_scope = current_scope
+        
+        is_symbol = 0
+        kind = ""
+        name = 0
+        sets_scope = 0
+        
+        // --- Functions, Subroutines, Combinators, Lambdas ---
+        IfCondition EqualTo(type, AST.FUNCTION) ThenBlock: {
+            is_symbol = 1
+            kind = "Function"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        IfCondition EqualTo(type, AST.SUBROUTINE) ThenBlock: {
+            is_symbol = 1
+            kind = "SubRoutine"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        IfCondition EqualTo(type, AST.COMBINATOR) ThenBlock: {
+            is_symbol = 1
+            kind = "Combinator"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        IfCondition EqualTo(type, AST.LAMBDA) ThenBlock: {
+            is_symbol = 1
+            kind = "Lambda"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        
+        // --- Parameters & Output Decls ---
+        IfCondition EqualTo(type, AST.PARAMETER) ThenBlock: {
+            is_symbol = 1
+            kind = "Parameter"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.OUTPUT_DECL) ThenBlock: {
+            is_symbol = 1
+            kind = "Output"
+            output_type = AST_GetData1(node)
+            name = LSP_TypeName(output_type)
+        }
+        
+        // --- All Pool Types ---
+        IfCondition EqualTo(type, AST.POOL_FIXED) ThenBlock: {
+            is_symbol = 1
+            kind = "FixedPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_DYNAMIC) ThenBlock: {
+            is_symbol = 1
+            kind = "DynamicPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_TEMPORAL) ThenBlock: {
+            is_symbol = 1
+            kind = "TemporalPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_NEURAL) ThenBlock: {
+            is_symbol = 1
+            kind = "NeuralPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_KERNEL) ThenBlock: {
+            is_symbol = 1
+            kind = "KernelPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_ACTOR) ThenBlock: {
+            is_symbol = 1
+            kind = "ActorPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_SECURITY) ThenBlock: {
+            is_symbol = 1
+            kind = "SecurityPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_CONSTRAINED) ThenBlock: {
+            is_symbol = 1
+            kind = "ConstrainedPool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_FILE) ThenBlock: {
+            is_symbol = 1
+            kind = "FilePool"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.POOL_LINKAGE) ThenBlock: {
+            is_symbol = 1
+            kind = "LinkagePool"
+            name = AST_GetData1(node)
+        }
+        
+        // --- Pool Members ---
+        IfCondition EqualTo(type, AST.POOL_MEMBER) ThenBlock: {
+            is_symbol = 1
+            kind = "Field"
+            name = AST_GetData1(node)
+        }
+        
+        // --- SubPools ---
+        IfCondition EqualTo(type, AST.SUBPOOL) ThenBlock: {
+            is_symbol = 1
+            kind = "SubPool"
+            name = AST_GetData1(node)
+        }
+        
+        // --- Imports ---
+        IfCondition EqualTo(type, AST.LIBRARY_IMPORT) ThenBlock: {
+            is_symbol = 1
+            kind = "Import"
+            name = AST_GetData1(node)
+        }
+        
+        // --- Module & Export ---
+        IfCondition EqualTo(type, AST.MODULE) ThenBlock: {
+            is_symbol = 1
+            kind = "Module"
+            name = AST_GetData1(node)
+        }
+        IfCondition EqualTo(type, AST.EXPORT) ThenBlock: {
+            is_symbol = 1
+            kind = "Export"
+            name = AST_GetData1(node)
+        }
+        
+        // --- Loop Declarations ---
+        IfCondition EqualTo(type, AST.LOOP_MAIN) ThenBlock: {
+            is_symbol = 1
+            kind = "LoopMain"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        IfCondition EqualTo(type, AST.LOOP_ACTOR) ThenBlock: {
+            is_symbol = 1
+            kind = "LoopActor"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        IfCondition EqualTo(type, AST.LOOP_START) ThenBlock: {
+            is_symbol = 1
+            kind = "LoopStart"
+            name = AST_GetData1(node)
+            sets_scope = 1
+        }
+        
+        // --- Macros ---
+        IfCondition EqualTo(type, AST.MACRO_DEFINE) ThenBlock: {
+            is_symbol = 1
+            kind = "Macro"
+            name = AST_GetData1(node)
+        }
+        
+        // --- Acronym Defs ---
+        IfCondition EqualTo(type, AST.ACRONYM_DEFS) ThenBlock: {
+            is_symbol = 1
+            kind = "AcronymDefs"
+            name = AST_GetData1(node)
+        }
+        
+        // --- Top-level Assignments only ---
+        IfCondition EqualTo(type, AST.ASSIGNMENT) ThenBlock: {
+            IfCondition EqualTo(current_scope, 0) ThenBlock: {
+                is_symbol = 1
+                kind = "Variable"
+                name = AST_GetData1(node)
+            }
+        }
+        
+        // --- Scope update ---
+        IfCondition EqualTo(sets_scope, 1) ThenBlock: {
+            IfCondition NotEqual(name, 0) ThenBlock: {
+                next_scope = name
+            }
+        }
+        
+        // --- Emit symbol ---
+        IfCondition EqualTo(is_symbol, 1) ThenBlock: {
+            IfCondition NotEqual(name, 0) ThenBlock: {
+                sym_obj = JSON.NewObject()
+                JSON.SetString(sym_obj, "name", name)
+                JSON.SetString(sym_obj, "kind", kind)
+                line = AST_GetLine(node)
+                JSON.SetNumber(sym_obj, "line", line)
+                
+                found = FileMap_Lookup(line)
+                IfCondition EqualTo(found, 1) ThenBlock: {
+                    JSON.SetNumber(sym_obj, "line", FileMap.result_line)
+                    JSON.SetString(sym_obj, "file", FileMap.result_file)
+                }
+                
+                IfCondition NotEqual(current_scope, 0) ThenBlock: {
+                    JSON.SetString(sym_obj, "scope", current_scope)
+                }
+                
+                JSON.PushObject(symbols_array, sym_obj)
+            }
+        }
+        
+        // --- Emit call edge ---
+        IfCondition EqualTo(type, AST.CALL) ThenBlock: {
+            target = AST_GetData1(node)
+            IfCondition NotEqual(target, 0) ThenBlock: {
+                call_obj = JSON.NewObject()
+                IfCondition NotEqual(current_scope, 0) ThenBlock: {
+                    JSON.SetString(call_obj, "from", current_scope)
+                } ElseBlock: {
+                    JSON.SetString(call_obj, "from", "<module>")
+                }
+                JSON.SetString(call_obj, "to", target)
+                line = AST_GetLine(node)
+                JSON.SetNumber(call_obj, "line", line)
+                
+                found = FileMap_Lookup(line)
+                IfCondition EqualTo(found, 1) ThenBlock: {
+                    JSON.SetNumber(call_obj, "line", FileMap.result_line)
+                    JSON.SetString(call_obj, "file", FileMap.result_file)
+                }
+                
+                JSON.PushObject(calls_array, call_obj)
+            }
+        }
+        
+        // --- Recurse children ---
+        count = AST_GetChildCount(node)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            child = AST_GetChild(node, i)
+            LSP_WalkAST(child, symbols_array, calls_array, next_scope)
+            i = Add(i, 1)
+        }
+    }
+}
+
+// =============================================================================
+// LINE LOCATION FROM DIAGNOSTIC MESSAGE
+// =============================================================================
+Function.LSP_FindLineForMessage {
+    Input: msg: Address
+    Input: sym_array: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(msg, 0) ThenBlock: { ReturnValue(1) }
+        
+        msg_len = StringLength(msg)
+        
+        // Messages from Analyzer2/3 start with "filename:NNN:"
+        first_colon = -1
+        idx = 0
+        WhileLoop LessThan(idx, msg_len) {
+            ch = RDMEM_8(msg, idx)
+            IfCondition EqualTo(ch, 58) ThenBlock: {
+                first_colon = idx
+                idx = msg_len
+            }
+            idx = Add(idx, 1)
+        }
+        
+        IfCondition GreaterEqual(first_colon, 0) ThenBlock: {
+            num_start = Add(first_colon, 1)
+            line_num = 0
+            has_digits = 0
+            d = num_start
+            WhileLoop LessThan(d, msg_len) {
+                digit = RDMEM_8(msg, d)
+                IfCondition And(GreaterEqual(digit, 48), LessEqual(digit, 57)) ThenBlock: {
+                    line_num = Add(Multiply(line_num, 10), Subtract(digit, 48))
+                    has_digits = 1
+                } ElseBlock: {
+                    d = msg_len
+                }
+                d = Add(d, 1)
+            }
+            IfCondition And(EqualTo(has_digits, 1), GreaterThan(line_num, 0)) ThenBlock: {
+                ReturnValue(line_num)
+            }
+        }
+        
+        // Fallback: try quoted names against symbols
+        sym_count = Array.Size(sym_array)
+        pos = 0
+        WhileLoop LessThan(pos, msg_len) {
+            ch = RDMEM_8(msg, pos)
+            IfCondition EqualTo(ch, 39) ThenBlock: {
+                name_start = Add(pos, 1)
+                close_pos = -1
+                end = name_start
+                WhileLoop LessThan(end, msg_len) {
+                    IfCondition EqualTo(RDMEM_8(msg, end), 39) ThenBlock: {
+                        close_pos = end
+                        end = msg_len
+                    }
+                    end = Add(end, 1)
+                }
+                IfCondition GreaterThan(close_pos, name_start) ThenBlock: {
+                    candidate = StringSubstring(msg, name_start, close_pos)
+                    IfCondition NotEqual(candidate, 0) ThenBlock: {
+                        j = 0
+                        WhileLoop LessThan(j, sym_count) {
+                            sym_tagged = Array.Get(sym_array, j)
+                            sym_obj = JSON.AsObject(sym_tagged)
+                            sym_name = JSON.GetString(sym_obj, "name")
+                            name_ok = LSP_IsText(sym_name)
+                            IfCondition EqualTo(name_ok, 1) ThenBlock: {
+                                IfCondition EqualTo(StringCompare(sym_name, candidate), 0) ThenBlock: {
+                                    sym_line = JSON.GetNumber(sym_obj, "line")
+                                    IfCondition GreaterThan(sym_line, 0) ThenBlock: {
+                                        ReturnValue(sym_line)
+                                    }
+                                }
+                            }
+                            j = Add(j, 1)
+                        }
+                    }
+                    pos = close_pos
+                }
+            }
+            pos = Add(pos, 1)
+        }
+        
+        ReturnValue(1)
+    }
+}
+
+// =============================================================================
+// IMPORT EXTRACTOR
+// =============================================================================
+Function.LSP_ExtractImports {
+    Input: ast: Address
+    Input: import_array: Address
+    Body: {
+        IfCondition EqualTo(ast, 0) ThenBlock: { ReturnValue(0) }
+        
+        ast_type = AST_GetType(ast)
+        IfCondition NotEqual(ast_type, AST.PROGRAM) ThenBlock: { ReturnValue(0) }
+        
+        count = AST_GetChildCount(ast)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            child = AST_GetChild(ast, i)
+            IfCondition NotEqual(child, 0) ThenBlock: {
+                child_type = AST_GetType(child)
+                IfCondition EqualTo(child_type, AST.LIBRARY_IMPORT) ThenBlock: {
+                    imp_name = AST_GetData1(child)
+                    IfCondition NotEqual(imp_name, 0) ThenBlock: {
+                        imp_obj = JSON.NewObject()
+                        JSON.SetString(imp_obj, "name", imp_name)
+                        line = AST_GetLine(child)
+                        JSON.SetNumber(imp_obj, "line", line)
+                        JSON.PushObject(import_array, imp_obj)
+                    }
+                }
+            }
+            i = Add(i, 1)
+        }
+    }
+}
+
+// =============================================================================
+// SEMANTIC CHECK STATE
+// =============================================================================
+FixedPool.LSPCheck {
+    "defined_funcs":  Initialize=0, CanChange=True
+    "defined_lines":  Initialize=0, CanChange=True
+    "called_funcs":   Initialize=0, CanChange=True
+    "called_lines":   Initialize=0, CanChange=True
+    "defined_pools":  Initialize=0, CanChange=True
+    "pool_lines":     Initialize=0, CanChange=True
+    "has_runtask":    Initialize=0, CanChange=True
+    "runtask_target": Initialize=0, CanChange=True
+    "runtask_line":   Initialize=0, CanChange=True
+    "defined_subs":   Initialize=0, CanChange=True
+    "sub_lines":      Initialize=0, CanChange=True
+    "import_count":   Initialize=0, CanChange=True
+}
+
+Function.LSPCheck_Init {
+    Body: {
+        LSPCheck.defined_funcs = Array.Create(128)
+        LSPCheck.defined_lines = Array.Create(128)
+        LSPCheck.called_funcs  = Array.Create(256)
+        LSPCheck.called_lines  = Array.Create(256)
+        LSPCheck.defined_pools = Array.Create(32)
+        LSPCheck.pool_lines    = Array.Create(32)
+        LSPCheck.defined_subs  = Array.Create(32)
+        LSPCheck.sub_lines     = Array.Create(32)
+        LSPCheck.has_runtask   = 0
+        LSPCheck.runtask_target = 0
+        LSPCheck.runtask_line  = 0
+        LSPCheck.import_count  = 0
+    }
+}
+
+// =============================================================================
+// COLLECTION PASS — walks AST collecting definitions and calls
+// =============================================================================
+Function.LSPCheck_Collect {
+    Input: node: Address
+    Body: {
+        IfCondition EqualTo(node, 0) ThenBlock: { ReturnValue(0) }
+        
+        type = AST_GetType(node)
+        line = AST_GetLine(node)
+        
+        // --- Collect function definitions ---
+        IfCondition EqualTo(type, AST.FUNCTION) ThenBlock: {
+            name = AST_GetData1(node)
+            IfCondition NotEqual(name, 0) ThenBlock: {
+                Array.Push(LSPCheck.defined_funcs, name)
+                Array.Push(LSPCheck.defined_lines, line)
+            }
+        }
+        
+        // --- Collect subroutine definitions ---
+        IfCondition EqualTo(type, AST.SUBROUTINE) ThenBlock: {
+            name = AST_GetData1(node)
+            IfCondition NotEqual(name, 0) ThenBlock: {
+                Array.Push(LSPCheck.defined_funcs, name)
+                Array.Push(LSPCheck.defined_lines, line)
+                Array.Push(LSPCheck.defined_subs, name)
+                Array.Push(LSPCheck.sub_lines, line)
+            }
+        }
+        
+        // --- Collect combinator definitions ---
+        IfCondition EqualTo(type, AST.COMBINATOR) ThenBlock: {
+            name = AST_GetData1(node)
+            IfCondition NotEqual(name, 0) ThenBlock: {
+                Array.Push(LSPCheck.defined_funcs, name)
+                Array.Push(LSPCheck.defined_lines, line)
+            }
+        }
+        
+        // --- Collect pool definitions ---
+        IfCondition And(GreaterEqual(type, AST.POOL), LessEqual(type, AST.POOL_LINKAGE)) ThenBlock: {
+            name = AST_GetData1(node)
+            IfCondition NotEqual(name, 0) ThenBlock: {
+                Array.Push(LSPCheck.defined_pools, name)
+                Array.Push(LSPCheck.pool_lines, line)
+            }
+        }
+        
+        // --- Count imports ---
+        IfCondition EqualTo(type, AST.LIBRARY_IMPORT) ThenBlock: {
+            LSPCheck.import_count = Add(LSPCheck.import_count, 1)
+        }
+        
+        // --- Collect function calls ---
+        IfCondition EqualTo(type, AST.CALL) ThenBlock: {
+            target = AST_GetData1(node)
+            IfCondition NotEqual(target, 0) ThenBlock: {
+                Array.Push(LSPCheck.called_funcs, target)
+                Array.Push(LSPCheck.called_lines, line)
+                
+                // Detect RunTask
+                IfCondition EqualTo(StringCompare(target, "RunTask"), 0) ThenBlock: {
+                    LSPCheck.has_runtask = 1
+                    LSPCheck.runtask_line = line
+                    arg_count = AST_GetChildCount(node)
+                    IfCondition GreaterThan(arg_count, 0) ThenBlock: {
+                        arg0 = AST_GetChild(node, 0)
+                        IfCondition NotEqual(arg0, 0) ThenBlock: {
+                            LSPCheck.runtask_target = AST_GetData1(arg0)
+                        }
+                    }
+                }
+            }
+        }
+        
+        // --- Recurse children ---
+        count = AST_GetChildCount(node)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            child = AST_GetChild(node, i)
+            LSPCheck_Collect(child)
+            i = Add(i, 1)
+        }
+    }
+}
+
+// =============================================================================
+// BUILTIN CHECK — returns 1 if name is a known compiler primitive
+// =============================================================================
+Function.LSPCheck_IsBuiltin {
+    Input: name: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(name, 0) ThenBlock: { ReturnValue(0) }
+        
+        // --- Core I/O ---
+        IfCondition EqualTo(StringCompare(name, "PrintMessage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PrintNumber"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PrintString"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PrintChar"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ReadInput"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ReadInputNumber"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "GetUserChoice"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ReadKey"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Math ---
+        IfCondition EqualTo(StringCompare(name, "Add"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Subtract"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Multiply"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Divide"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Modulo"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Power"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Negate"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Increment"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Decrement"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "AbsoluteValue"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "SquareRoot"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Floor"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Ceil"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Round"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Min"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Max"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Clamp"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Sign"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Lerp"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Sin"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Cos"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Tan"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Exp"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Log"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Log2"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Log10"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "FusedMultiplyAdd"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Hypotenuse"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Comparison ---
+        IfCondition EqualTo(StringCompare(name, "EqualTo"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "NotEqual"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "LessThan"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "GreaterThan"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "LessEqual"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "GreaterEqual"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Logic ---
+        IfCondition EqualTo(StringCompare(name, "And"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Or"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Not"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Xor"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Bitwise ---
+        IfCondition EqualTo(StringCompare(name, "BitwiseAnd"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "BitwiseOr"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "BitwiseXor"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "BitwiseNot"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "LeftShift"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "RightShift"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PopCount"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CountLeadingZeros"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CountTrailingZeros"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "RotateLeft"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "RotateRight"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ByteSwap"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Memory ---
+        IfCondition EqualTo(StringCompare(name, "Allocate"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Deallocate"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "GetByte"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "SetByte"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "MemoryCopy"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "MemorySet"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "MemoryCompare"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Dereference"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StoreValue"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "AddressOf"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "SizeOf"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- LinkagePool ops ---
+        IfCondition EqualTo(StringCompare(name, "AllocateLinkage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "FreeLinkage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CopyLinkage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CopyLinkageInto"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ResetLinkage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CompareLinkage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PoolSize"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PoolFieldCount"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PoolFieldOffset"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Strings ---
+        IfCondition EqualTo(StringCompare(name, "StringLength"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringCompare"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringCopy"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringConcat"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringConcatPooled"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringEquals"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringContains"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringStartsWith"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringEndsWith"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringSubstring"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringToUpper"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringToLower"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringTrim"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringReplace"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringToString"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "NumberToString"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringToNumber"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringFromChar"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringIndexOf"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringExtract"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringExtractUntil"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "StringSplit"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- File I/O ---
+        IfCondition EqualTo(StringCompare(name, "ReadTextFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "WriteTextFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "AppendTextFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "FileExists"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "OpenFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CloseFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ReadFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "WriteFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "SeekPosition"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "FlushFile"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "GetFileSize"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "CreateDirectory"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DeleteDirectory"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ListDirectory"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DirectoryExists"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- System ---
+        IfCondition EqualTo(StringCompare(name, "SystemCall"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ProcessExit"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "RunTask"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "HaltProgram"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Debug ---
+        IfCondition EqualTo(StringCompare(name, "DebugAssert"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DebugTrace"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DebugBreak"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DebugMemory"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DebugPerf"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "DebugInspect"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Atomics ---
+        IfCondition EqualTo(StringCompare(name, "AtomicRead"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "AtomicWrite"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "AtomicAdd"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "AtomicCompareSwap"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Hardware ---
+        IfCondition EqualTo(StringCompare(name, "PortRead"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "PortWrite"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "MMIORead"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "MMIOWrite"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Arena ---
+        IfCondition EqualTo(StringCompare(name, "Arena_Init"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Arena_Alloc"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Arena_EnsureInit"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "Arena_Reset"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // --- Array operations ---
+        IfCondition EqualTo(StringCompare(name, "ArrayCreate"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ArrayGet"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ArraySet"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(name, "ArraySize"), 0) ThenBlock: { ReturnValue(1) }
+        
+        ReturnValue(0)
+    }
+}
+
+// =============================================================================
+// STRING HELPERS
+// =============================================================================
+Function.LSP_StrStartsWith {
+    Input: str: Address
+    Input: prefix: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(str, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(prefix, 0) ThenBlock: { ReturnValue(0) }
+        
+        str_len = StringLength(str)
+        pre_len = StringLength(prefix)
+        
+        IfCondition GreaterThan(pre_len, str_len) ThenBlock: { ReturnValue(0) }
+        
+        i = 0
+        WhileLoop LessThan(i, pre_len) {
+            a = RDMEM_8(str, i)
+            b = RDMEM_8(prefix, i)
+            IfCondition NotEqual(a, b) ThenBlock: { ReturnValue(0) }
+            i = Add(i, 1)
+        }
+        
+        ReturnValue(1)
+    }
+}
+
+Function.LSP_StrContains {
+    Input: haystack: Address
+    Input: needle: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(haystack, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(needle, 0) ThenBlock: { ReturnValue(0) }
+        
+        h_len = StringLength(haystack)
+        n_len = StringLength(needle)
+        
+        IfCondition GreaterThan(n_len, h_len) ThenBlock: { ReturnValue(0) }
+        
+        limit = Subtract(h_len, n_len)
+        i = 0
+        WhileLoop LessEqual(i, limit) {
+            match = 1
+            j = 0
+            WhileLoop LessThan(j, n_len) {
+                a = RDMEM_8(haystack, Add(i, j))
+                b = RDMEM_8(needle, j)
+                IfCondition NotEqual(a, b) ThenBlock: {
+                    match = 0
+                    j = n_len
+                }
+                j = Add(j, 1)
+            }
+            IfCondition EqualTo(match, 1) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 1)
+        }
+        
+        ReturnValue(0)
+    }
+}
+
+Function.LSP_IsImportedFunc {
+    Input: func_name: Address
+    Input: import_array: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(func_name, 0) ThenBlock: { ReturnValue(0) }
+        
+        // Skip well-known runtime builtins
+        IfCondition EqualTo(StringCompare(func_name, "Arena_Init"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "ProcessExit"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "HaltProgram"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "RunTask"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Allocate"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Deallocate"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "SystemCall"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "GetByte"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "SetByte"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "StringLength"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "StringCompare"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "StringConcat"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "StringSubstring"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "StringCopy"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "NumberToString"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "StringToNumber"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "PrintMessage"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "PrintNumber"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "PrintChar"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "PrintString"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Add"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Subtract"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Multiply"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Divide"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Modulo"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "EqualTo"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "NotEqual"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "LessThan"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "GreaterThan"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "LessEqual"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "GreaterEqual"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "And"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Or"), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(StringCompare(func_name, "Not"), 0) ThenBlock: { ReturnValue(1) }
+        
+        // Check against import prefixes
+        imp_count = Array.Size(import_array)
+        k = 0
+        WhileLoop LessThan(k, imp_count) {
+            imp_tagged = Array.Get(import_array, k)
+            imp_obj = JSON.AsObject(imp_tagged)
+            imp_name = JSON.GetString(imp_obj, "name")
+            IfCondition NotEqual(imp_name, 0) ThenBlock: {
+                IfCondition EqualTo(LSP_StrStartsWith(func_name, imp_name), 1) ThenBlock: {
+                    ReturnValue(1)
+                }
+                // Check short name: import "Compiler.Frontend.Lexer.CLexerMain"
+                // exports functions like "Lex_Init" — match on last segment
+                dot_name = imp_name
+                imp_len = StringLength(imp_name)
+                last_dot = -1
+                d = 0
+                WhileLoop LessThan(d, imp_len) {
+                    ch = RDMEM_8(imp_name, d)
+                    IfCondition EqualTo(ch, 46) ThenBlock: {
+                        last_dot = d
+                    }
+                    d = Add(d, 1)
+                }
+                IfCondition GreaterEqual(last_dot, 0) ThenBlock: {
+                    short_prefix = StringSubstring(imp_name, Add(last_dot, 1), imp_len)
+                    IfCondition NotEqual(short_prefix, 0) ThenBlock: {
+                        IfCondition EqualTo(LSP_StrStartsWith(func_name, short_prefix), 1) ThenBlock: {
+                            ReturnValue(1)
+                        }
+                    }
+                }
+            }
+            k = Add(k, 1)
+        }
+        
+        ReturnValue(0)
+    }
+}
+
+// =============================================================================
+// HELPER: Check if name exists in an XArray of strings
+// =============================================================================
+Function.LSPCheck_InArray {
+    Input: arr: Address
+    Input: name: Address
+    Output: Integer
+    Body: {
+        count = Array.Size(arr)
+        i = 0
+        WhileLoop LessThan(i, count) {
+            entry = Array.Get(arr, i)
+            IfCondition NotEqual(entry, 0) ThenBlock: {
+                IfCondition EqualTo(StringCompare(entry, name), 0) ThenBlock: {
+                    ReturnValue(1)
+                }
+            }
+            i = Add(i, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// =============================================================================
+// MAIN SEMANTIC CHECK — cross-references collected data, emits diagnostics
+// =============================================================================
+Function.LSPCheck_Run {
+    Input: diag_array: Address
+    Body: {
+        // CHECK 1: Undefined function calls (only when no imports)
+        IfCondition EqualTo(LSPCheck.import_count, 0) ThenBlock: {
+            call_count = Array.Size(LSPCheck.called_funcs)
+            i = 0
+            WhileLoop LessThan(i, call_count) {
+                called = Array.Get(LSPCheck.called_funcs, i)
+                called_line = Array.Get(LSPCheck.called_lines, i)
+                
+                IfCondition NotEqual(called, 0) ThenBlock: {
+                    is_builtin = LSPCheck_IsBuiltin(called)
+                    IfCondition EqualTo(is_builtin, 0) ThenBlock: {
+                        is_defined = LSPCheck_InArray(LSPCheck.defined_funcs, called)
+                        IfCondition EqualTo(is_defined, 0) ThenBlock: {
+                            has_dot = StringContains(called, ".")
+                            IfCondition EqualTo(has_dot, 0) ThenBlock: {
+                                diag = JSON.NewObject()
+                                JSON.SetNumber(diag, "line", called_line)
+                                JSON.SetNumber(diag, "col", 0)
+                                msg = StringConcat("Undefined function: '", called)
+                                msg = StringConcat(msg, "' (not defined in this file or builtins)")
+                                JSON.SetString(diag, "message", msg)
+                                JSON.SetString(diag, "severity", "Warning")
+                                JSON.PushObject(diag_array, diag)
+                            }
+                        }
+                    }
+                }
+                i = Add(i, 1)
+            }
+        }
+        
+        // CHECK 2: Duplicate function/subroutine definitions
+        def_count = Array.Size(LSPCheck.defined_funcs)
+        i = 0
+        WhileLoop LessThan(i, def_count) {
+            name_i = Array.Get(LSPCheck.defined_funcs, i)
+            line_i = Array.Get(LSPCheck.defined_lines, i)
+            
+            IfCondition NotEqual(name_i, 0) ThenBlock: {
+                j = Add(i, 1)
+                WhileLoop LessThan(j, def_count) {
+                    name_j = Array.Get(LSPCheck.defined_funcs, j)
+                    IfCondition NotEqual(name_j, 0) ThenBlock: {
+                        IfCondition EqualTo(StringCompare(name_i, name_j), 0) ThenBlock: {
+                            line_j = Array.Get(LSPCheck.defined_lines, j)
+                            diag = JSON.NewObject()
+                            JSON.SetNumber(diag, "line", line_j)
+                            JSON.SetNumber(diag, "col", 0)
+                            msg = StringConcat("Duplicate definition: '", name_j)
+                            msg = StringConcat(msg, "' (first defined on line ")
+                            msg = StringConcat(msg, NumberToString(line_i))
+                            msg = StringConcat(msg, ")")
+                            JSON.SetString(diag, "message", msg)
+                            JSON.SetString(diag, "severity", "Error")
+                            JSON.PushObject(diag_array, diag)
+                        }
+                    }
+                    j = Add(j, 1)
+                }
+            }
+            i = Add(i, 1)
+        }
+        
+        // CHECK 3: Duplicate pool definitions
+        pool_count = Array.Size(LSPCheck.defined_pools)
+        i = 0
+        WhileLoop LessThan(i, pool_count) {
+            name_i = Array.Get(LSPCheck.defined_pools, i)
+            line_i = Array.Get(LSPCheck.pool_lines, i)
+            
+            IfCondition NotEqual(name_i, 0) ThenBlock: {
+                j = Add(i, 1)
+                WhileLoop LessThan(j, pool_count) {
+                    name_j = Array.Get(LSPCheck.defined_pools, j)
+                    IfCondition NotEqual(name_j, 0) ThenBlock: {
+                        IfCondition EqualTo(StringCompare(name_i, name_j), 0) ThenBlock: {
+                            line_j = Array.Get(LSPCheck.pool_lines, j)
+                            diag = JSON.NewObject()
+                            JSON.SetNumber(diag, "line", line_j)
+                            JSON.SetNumber(diag, "col", 0)
+                            msg = StringConcat("Duplicate pool: '", name_j)
+                            msg = StringConcat(msg, "' (first defined on line ")
+                            msg = StringConcat(msg, NumberToString(line_i))
+                            msg = StringConcat(msg, ")")
+                            JSON.SetString(diag, "message", msg)
+                            JSON.SetString(diag, "severity", "Error")
+                            JSON.PushObject(diag_array, diag)
+                        }
+                    }
+                    j = Add(j, 1)
+                }
+            }
+            i = Add(i, 1)
+        }
+        
+        // CHECK 4: RunTask target validation
+        IfCondition EqualTo(LSPCheck.has_runtask, 1) ThenBlock: {
+            IfCondition NotEqual(LSPCheck.runtask_target, 0) ThenBlock: {
+                found = LSPCheck_InArray(LSPCheck.defined_subs, LSPCheck.runtask_target)
+                IfCondition EqualTo(found, 0) ThenBlock: {
+                    diag = JSON.NewObject()
+                    JSON.SetNumber(diag, "line", LSPCheck.runtask_line)
+                    JSON.SetNumber(diag, "col", 0)
+                    msg = StringConcat("RunTask target '", LSPCheck.runtask_target)
+                    msg = StringConcat(msg, "' is not a defined SubRoutine")
+                    JSON.SetString(diag, "message", msg)
+                    JSON.SetString(diag, "severity", "Warning")
+                    JSON.PushObject(diag_array, diag)
+                }
+            }
+        }
+    }
+}
+
+Function.LSP_ExtractQuotedName {
+    Input: msg: Address
+    Output: Address
+    Body: {
+        IfCondition EqualTo(msg, 0) ThenBlock: { ReturnValue(0) }
+        
+        msg_len = StringLength(msg)
+        
+        quote1 = -1
+        idx = 0
+        WhileLoop LessThan(idx, msg_len) {
+            ch = RDMEM_8(msg, idx)
+            IfCondition EqualTo(ch, 39) ThenBlock: {
+                quote1 = idx
+                idx = msg_len
+            }
+            idx = Add(idx, 1)
+        }
+        
+        IfCondition LessThan(quote1, 0) ThenBlock: { ReturnValue(0) }
+        
+        search_start = Add(quote1, 1)
+        quote2 = -1
+        idx = search_start
+        WhileLoop LessThan(idx, msg_len) {
+            ch = RDMEM_8(msg, idx)
+            IfCondition EqualTo(ch, 39) ThenBlock: {
+                quote2 = idx
+                idx = msg_len
+            }
+            idx = Add(idx, 1)
+        }
+        
+        IfCondition LessThan(quote2, 0) ThenBlock: { ReturnValue(0) }
+        
+        len = Subtract(quote2, search_start)
+        IfCondition LessEqual(len, 0) ThenBlock: { ReturnValue(0) }
+        
+        name = StringSubstring(msg, search_start, quote2)
+        ReturnValue(name)
+    }
+}
+
+// =============================================================================
+// DoWork — encapsulated LSP analysis pipeline
+// Called per-request. Returns a JSON root object with keys:
+//   ok, file, symbols, calls, imports, diagnostics
+// On error: returns an object with ok=0 and error string.
+// =============================================================================
+Function.LSP_DoWork {
+    Input: source_path: Address
+    Output: Address
+    Body: {
+        Arena_Init()
+        
+        // --- Reset per-request state ---
+        LSP.filename   = 0
+        LSP.source     = 0
+        LSP.source_len = 0
+        LSP.ast        = 0
+        
+        // --- Validate source path ---
+        IfCondition EqualTo(source_path, 0) ThenBlock: {
+            err = JSON.NewObject()
+            JSON.SetBool(err, "ok", 0)
+            JSON.SetString(err, "error", "source is required")
+            ReturnValue(err)
+        }
+        
+        LSP.filename = source_path
+        
+        // --- Load file ---
+        load_ok = LSP_LoadFile(LSP.filename)
+        IfCondition EqualTo(load_ok, 0) ThenBlock: {
+            err = JSON.NewObject()
+            JSON.SetBool(err, "ok", 0)
+            JSON.SetString(err, "error", "Cannot read file")
+            ReturnValue(err)
+        }
+        
+        // =====================================================================
+        // Phase 0: Import Resolution
+        // =====================================================================
+        source = LSP.source
+        source = AutoImport_Resolve(source)
+        
+        len = StringLength(source)
+        has_imports = 0
+        scan_pos = 0
+        WhileLoop LessThan(scan_pos, len) {
+            c = RDMEM_8(source, scan_pos)
+            // 'L' (76) for LibraryImport.
+            IfCondition EqualTo(c, 76) ThenBlock: {
+                IfCondition LessThan(Add(scan_pos, 14), len) ThenBlock: {
+                    c13 = RDMEM_8(source, Add(scan_pos, 13))
+                    IfCondition EqualTo(c13, 46) ThenBlock: {
+                        has_imports = 1
+                        scan_pos = len
+                    }
+                }
+            }
+            // 'I' (73) for Import. at line start
+            IfCondition EqualTo(c, 73) ThenBlock: {
+                is_line_start = 0
+                IfCondition EqualTo(scan_pos, 0) ThenBlock: {
+                    is_line_start = 1
+                } ElseBlock: {
+                    prev_c = RDMEM_8(source, Subtract(scan_pos, 1))
+                    IfCondition EqualTo(prev_c, 10) ThenBlock: {
+                        is_line_start = 1
+                    }
+                }
+                IfCondition EqualTo(is_line_start, 1) ThenBlock: {
+                    IfCondition LessThan(Add(scan_pos, 7), len) ThenBlock: {
+                        c6 = RDMEM_8(source, Add(scan_pos, 6))
+                        IfCondition EqualTo(c6, 46) ThenBlock: {
+                            has_imports = 1
+                            scan_pos = len
+                        }
+                    }
+                }
+            }
+            scan_pos = Add(scan_pos, 1)
+        }
+        
+        IfCondition EqualTo(has_imports, 1) ThenBlock: {
+            resolved = Import_ResolveAll(source)
+            IfCondition NotEqual(resolved, 0) ThenBlock: {
+                LSP.source = resolved
+                LSP.source_len = StringLength(resolved)
+            }
+        }
+        
+        IfCondition EqualTo(has_imports, 0) ThenBlock: {
+            FileMap_Init()
+            FileMap_AddEntry(1, LSP.filename)
+        }
+        
+        // =====================================================================
+        // Phase 1: Lex + Parse
+        // =====================================================================
+        Lex_Init(LSP.source, LSP.source_len)
+        Lex_Tokenize()
+        
+        root = JSON.NewObject()
+        JSON.SetString(root, "file", LSP.filename)
+        
+        diag_array = JSON.NewArray()
+        sym_array  = JSON.NewArray()
+        call_array = JSON.NewArray()
+        
+        IfCondition EqualTo(Lex.error, 1) ThenBlock: {
+            diag = JSON.NewObject()
+            JSON.SetNumber(diag, "line", Lex.error_line)
+            JSON.SetNumber(diag, "col", Lex.error_col)
+            JSON.SetString(diag, "message", "Lexer Error")
+            JSON.SetString(diag, "severity", "Error")
+            JSON.PushObject(diag_array, diag)
+        } ElseBlock: {
+            Parse_Init(Lex.token_count)
+            LSP.ast = Parse_Program()
+            IfCondition EqualTo(Parse_HasError(), 1) ThenBlock: {
+                diag = JSON.NewObject()
+                JSON.SetNumber(diag, "line", PParser.p_error_line)
+                JSON.SetNumber(diag, "col", PParser.p_error_col)
+                msg = "Parser Error"
+                IfCondition NotEqual(PParser.p_error_msg, 0) ThenBlock: { msg = PParser.p_error_msg }
+                JSON.SetString(diag, "message", msg)
+                JSON.SetString(diag, "severity", "Error")
+                JSON.PushObject(diag_array, diag)
+            }
+        }
+        
+        // --- Symbols + Calls ---
+        IfCondition NotEqual(LSP.ast, 0) ThenBlock: {
+            LSP_WalkAST(LSP.ast, sym_array, call_array, 0)
+        }
+        
+        // --- Imports ---
+        import_array = JSON.NewArray()
+        IfCondition NotEqual(LSP.ast, 0) ThenBlock: {
+            LSP_ExtractImports(LSP.ast, import_array)
+        }
+        
+        // --- Semantic Checks ---
+        IfCondition NotEqual(LSP.ast, 0) ThenBlock: {
+            LSPCheck_Init()
+            LSPCheck_Collect(LSP.ast)
+            IfCondition EqualTo(has_imports, 1) ThenBlock: {
+                LSPCheck.import_count = 1
+            }
+            LSPCheck_Run(diag_array)
+        }
+        
+        // =====================================================================
+        // Static Analysis Pass 1 (Memory/Unused)
+        // =====================================================================
+        IfCondition NotEqual(LSP.ast, 0) ThenBlock: {
+            Analyzer.Init()
+            Analyzer.WalkNode(LSP.ast)
+            Analyzer.PostAnalysis()
+            
+            i = 0
+            WhileLoop LessThan(i, Analyzer.error_count) {
+                msg = Array.Get(Analyzer.errors, i)
+                IfCondition NotEqual(msg, 0) ThenBlock: {
+                    diag = JSON.NewObject()
+                    err_line = LSP_FindLineForMessage(msg, sym_array)
+                    found = FileMap_Lookup(err_line)
+                    IfCondition EqualTo(found, 1) ThenBlock: {
+                        JSON.SetNumber(diag, "line", FileMap.result_line)
+                        JSON.SetString(diag, "file", FileMap.result_file)
+                    } ElseBlock: {
+                        JSON.SetNumber(diag, "line", err_line)
+                    }
+                    JSON.SetNumber(diag, "col", 0)
+                    tagged_msg = StringConcat("[MEM] ", msg)
+                    JSON.SetString(diag, "message", tagged_msg)
+                    JSON.SetString(diag, "severity", "Error")
+                    JSON.SetString(diag, "source", "analyzer")
+                    JSON.PushObject(diag_array, diag)
+                }
+                i = Add(i, 1)
+            }
+            
+            i = 0
+            WhileLoop LessThan(i, Analyzer.warning_count) {
+                msg = Array.Get(Analyzer.warnings, i)
+                IfCondition NotEqual(msg, 0) ThenBlock: {
+                    is_undef_warning = StringContains(msg, "called but not defined")
+                    skip = 0
+                    IfCondition EqualTo(is_undef_warning, 1) ThenBlock: {
+                        IfCondition EqualTo(has_imports, 1) ThenBlock: {
+                            skip = 1
+                        } ElseBlock: {
+                            quoted_name = LSP_ExtractQuotedName(msg)
+                            IfCondition NotEqual(quoted_name, 0) ThenBlock: {
+                                skip = LSP_IsImportedFunc(quoted_name, import_array)
+                            }
+                        }
+                    }
+                    
+                    IfCondition EqualTo(skip, 0) ThenBlock: {
+                        diag = JSON.NewObject()
+                        warn_line = LSP_FindLineForMessage(msg, sym_array)
+                        found = FileMap_Lookup(warn_line)
+                        IfCondition EqualTo(found, 1) ThenBlock: {
+                            JSON.SetNumber(diag, "line", FileMap.result_line)
+                            JSON.SetString(diag, "file", FileMap.result_file)
+                        } ElseBlock: {
+                            JSON.SetNumber(diag, "line", warn_line)
+                        }
+                        JSON.SetNumber(diag, "col", 0)
+                        tagged_msg = StringConcat("[MEM] ", msg)
+                        JSON.SetString(diag, "message", tagged_msg)
+                        JSON.SetString(diag, "severity", "Warning")
+                        JSON.SetString(diag, "source", "analyzer")
+                        JSON.PushObject(diag_array, diag)
+                    }
+                }
+                i = Add(i, 1)
+            }
+            
+            Analyzer.Cleanup()
+        }
+        
+        // =====================================================================
+        // Static Analysis Pass 2 (Control Flow)
+        // =====================================================================
+        IfCondition NotEqual(LSP.ast, 0) ThenBlock: {
+            Analyzer2.Run(LSP.ast)
+            
+            i = 0
+            WhileLoop LessThan(i, Analyzer2.warning_count) {
+                msg = Array.Get(Analyzer2.warnings, i)
+                IfCondition NotEqual(msg, 0) ThenBlock: {
+                    diag = JSON.NewObject()
+                    warn_line = LSP_FindLineForMessage(msg, sym_array)
+                    found = FileMap_Lookup(warn_line)
+                    IfCondition EqualTo(found, 1) ThenBlock: {
+                        JSON.SetNumber(diag, "line", FileMap.result_line)
+                        JSON.SetString(diag, "file", FileMap.result_file)
+                    } ElseBlock: {
+                        JSON.SetNumber(diag, "line", warn_line)
+                    }
+                    JSON.SetNumber(diag, "col", 0)
+                    tagged_msg = StringConcat("[CFG] ", msg)
+                    JSON.SetString(diag, "message", tagged_msg)
+                    JSON.SetString(diag, "severity", "Warning")
+                    JSON.SetString(diag, "source", "analyzer2")
+                    JSON.PushObject(diag_array, diag)
+                }
+                i = Add(i, 1)
+            }
+            
+            IfCondition NotEqual(Analyzer2.hints, 0) ThenBlock: {
+                i = 0
+                WhileLoop LessThan(i, Analyzer2.hint_count) {
+                    msg = Array.Get(Analyzer2.hints, i)
+                    IfCondition NotEqual(msg, 0) ThenBlock: {
+                        diag = JSON.NewObject()
+                        hint_line = LSP_FindLineForMessage(msg, sym_array)
+                        found = FileMap_Lookup(hint_line)
+                        IfCondition EqualTo(found, 1) ThenBlock: {
+                            JSON.SetNumber(diag, "line", FileMap.result_line)
+                            JSON.SetString(diag, "file", FileMap.result_file)
+                        } ElseBlock: {
+                            JSON.SetNumber(diag, "line", hint_line)
+                        }
+                        JSON.SetNumber(diag, "col", 0)
+                        tagged_msg = StringConcat("[CFG] ", msg)
+                        JSON.SetString(diag, "message", tagged_msg)
+                        JSON.SetString(diag, "severity", "Hint")
+                        JSON.SetString(diag, "source", "analyzer2")
+                        JSON.PushObject(diag_array, diag)
+                    }
+                    i = Add(i, 1)
+                }
+            }
+        }
+        
+        // =====================================================================
+        // Static Analysis Pass 3 (Data Flow)
+        // =====================================================================
+        IfCondition NotEqual(LSP.ast, 0) ThenBlock: {
+            Analyzer3.Run(LSP.ast)
+            
+            i = 0
+            WhileLoop LessThan(i, Analyzer3.error_count) {
+                msg = Array.Get(Analyzer3.errors, i)
+                IfCondition NotEqual(msg, 0) ThenBlock: {
+                    diag = JSON.NewObject()
+                    err_line = LSP_FindLineForMessage(msg, sym_array)
+                    found = FileMap_Lookup(err_line)
+                    IfCondition EqualTo(found, 1) ThenBlock: {
+                        JSON.SetNumber(diag, "line", FileMap.result_line)
+                        JSON.SetString(diag, "file", FileMap.result_file)
+                    } ElseBlock: {
+                        JSON.SetNumber(diag, "line", err_line)
+                    }
+                    JSON.SetNumber(diag, "col", 0)
+                    tagged_msg = StringConcat("[DFA] ", msg)
+                    JSON.SetString(diag, "message", tagged_msg)
+                    JSON.SetString(diag, "severity", "Error")
+                    JSON.SetString(diag, "source", "analyzer3")
+                    JSON.PushObject(diag_array, diag)
+                }
+                i = Add(i, 1)
+            }
+            
+            i = 0
+            WhileLoop LessThan(i, Analyzer3.warning_count) {
+                msg = Array.Get(Analyzer3.warnings, i)
+                IfCondition NotEqual(msg, 0) ThenBlock: {
+                    diag = JSON.NewObject()
+                    warn_line = LSP_FindLineForMessage(msg, sym_array)
+                    found = FileMap_Lookup(warn_line)
+                    IfCondition EqualTo(found, 1) ThenBlock: {
+                        JSON.SetNumber(diag, "line", FileMap.result_line)
+                        JSON.SetString(diag, "file", FileMap.result_file)
+                    } ElseBlock: {
+                        JSON.SetNumber(diag, "line", warn_line)
+                    }
+                    JSON.SetNumber(diag, "col", 0)
+                    tagged_msg = StringConcat("[DFA] ", msg)
+                    JSON.SetString(diag, "message", tagged_msg)
+                    JSON.SetString(diag, "severity", "Warning")
+                    JSON.SetString(diag, "source", "analyzer3")
+                    JSON.PushObject(diag_array, diag)
+                }
+                i = Add(i, 1)
+            }
+            
+            Analyzer3.Cleanup()
+        }
+        
+        // --- Build response ---
+        JSON.SetBool(root, "ok", 1)
+        JSON.SetArray(root, "symbols", sym_array)
+        JSON.SetArray(root, "calls", call_array)
+        JSON.SetArray(root, "imports", import_array)
+        JSON.SetArray(root, "diagnostics", diag_array)
+        
+        Lex_Free()
+        ReturnValue(root)
+    }
+}
+
+// =============================================================================
+// IPC LAYER
+// =============================================================================
+
+Function.LSP_BuildSchema {
+    Output: Address
+    Body: {
+        s = UtilArgs_NewSchema("AilangLSP", "Analyze AILang source files: lex, parse, AST walk, semantic checks, and static analysis (Memory, CFG, DFA)")
+        UtilArgs_AddField(s, "source", "string", 1, "Absolute path to the .ailang source file", "source")
+        ReturnValue(s)
+    }
+}
+
+// Wire buffer only. The response object aliases literals and AST strings.
+Function.LSP_FreeStr {
+    Input: str: Address
+    Body: {
+        IfCondition EqualTo(str, 0) ThenBlock: { ReturnValue(0) }
+        n = StringLength(str)
+        Deallocate(str, Add(n, 1))
+    }
+}
+
+Function.LSP_SendError {
+    Input: client_fd: Integer
+    Input: id: Address
+    Input: msg: Address
+    Body: {
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "result")
+        IfCondition NotEqual(id, 0) ThenBlock: { JSON.SetString(resp, "id", id) }
+        JSON.SetBool(resp, "ok", 0)
+        JSON.SetString(resp, "error", msg)
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Ipc_FreeShallow(resp)
+        LSP_FreeStr(wire)
+    }
+}
+
+Function.LSP_SendResult {
+    Input: client_fd: Integer
+    Input: id: Address
+    Input: result_obj: Address
+    Body: {
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "result")
+        IfCondition NotEqual(id, 0) ThenBlock: { JSON.SetString(resp, "id", id) }
+        
+        // Copy top-level keys from result_obj into resp
+        ok_val = JSON.GetBool(result_obj, "ok")
+        JSON.SetBool(resp, "ok", ok_val)
+        
+        IfCondition EqualTo(ok_val, 0) ThenBlock: {
+            err_msg = JSON.GetString(result_obj, "error")
+            IfCondition EqualTo(err_msg, 0) ThenBlock: {
+                err_msg = "analysis failed"
+            }
+            JSON.SetString(resp, "error", err_msg)
+        } ElseBlock: {
+            file_val = JSON.GetString(result_obj, "file")
+            IfCondition NotEqual(file_val, 0) ThenBlock: {
+                JSON.SetString(resp, "file", file_val)
+            }
+            
+            syms = JSON.GetArray(result_obj, "symbols")
+            IfCondition NotEqual(syms, 0) ThenBlock: {
+                JSON.SetArray(resp, "symbols", syms)
+            }
+            
+            calls = JSON.GetArray(result_obj, "calls")
+            IfCondition NotEqual(calls, 0) ThenBlock: {
+                JSON.SetArray(resp, "calls", calls)
+            }
+            
+            imps = JSON.GetArray(result_obj, "imports")
+            IfCondition NotEqual(imps, 0) ThenBlock: {
+                JSON.SetArray(resp, "imports", imps)
+            }
+            
+            diags = JSON.GetArray(result_obj, "diagnostics")
+            IfCondition NotEqual(diags, 0) ThenBlock: {
+                JSON.SetArray(resp, "diagnostics", diags)
+            }
+        }
+        
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Ipc_FreeShallow(resp)
+        LSP_FreeStr(wire)
+    }
+}
+
+Function.LSP_SendSchema {
+    Input: client_fd: Integer
+    Body: {
+        schema_str = UtilArgs_ExportToolSchema(LSPState.schema)
+        parsed = ParseJSON(schema_str)
+        schema_obj = JSON.AsObject(parsed)
+        resp = JSON.NewObject()
+        JSON.SetString(resp, "method", "schema_response")
+        IfCondition NotEqual(schema_obj, 0) ThenBlock: { JSON.SetObject(resp, "schema", schema_obj) }
+        wire = JSON.SerializeObject(resp)
+        PlatformIPC_SendMsg(client_fd, wire)
+        Ipc_FreeShallow(resp)
+        JSON.Free(parsed)
+        IfCondition NotEqual(schema_str, 0) ThenBlock: {
+            Deallocate(schema_str, Add(StringLength(schema_str), 1))
+        }
+        LSP_FreeStr(wire)
+    }
+}
+
+Function.LSP_HandleRequest {
+    Input: client_fd: Integer
+    Input: req_str: Address
+    Body: {
+        parsed = ParseJSON(req_str)
+        IfCondition EqualTo(parsed, 0) ThenBlock: {
+            LSP_SendError(client_fd, 0, "invalid JSON")
+            ReturnValue(0)
+        }
+        obj = JSON.AsObject(parsed)
+        IfCondition EqualTo(obj, 0) ThenBlock: {
+            LSP_SendError(client_fd, 0, "request must be a JSON object")
+            JSON.Free(parsed)  ReturnValue(0)
+        }
+        method = JSON.GetString(obj, "method")
+        IfCondition EqualTo(method, 0) ThenBlock: {
+            LSP_SendError(client_fd, 0, "missing method")
+            JSON.Free(parsed)  ReturnValue(0)
+        }
+
+        IfCondition EqualTo(StringCompare(method, "schema"), 0) ThenBlock: {
+            LSP_SendSchema(client_fd)
+            JSON.Free(parsed)  ReturnValue(0)
+        }
+
+        IfCondition EqualTo(StringCompare(method, "call"), 0) ThenBlock: {
+            id        = JSON.GetString(obj, "id")
+            args      = JSON.GetObject(obj, "args")
+            validated = UtilArgs_ParseIPC(LSPState.schema, args)
+            IfCondition EqualTo(validated, 0) ThenBlock: {
+                LSP_SendError(client_fd, id, "missing required argument: source")
+                JSON.Free(parsed)  ReturnValue(0)
+            }
+            source = UtilArgs_GetString(validated, "source")
+            IfCondition EqualTo(source, 0) ThenBlock: {
+                LSP_SendError(client_fd, id, "source is required")
+                JSON.Free(parsed)  ReturnValue(0)
+            }
+
+            result = LSP_DoWork(source)
+            LSP_SendResult(client_fd, id, result)
+            JSON.Free(parsed)
+            ReturnValue(0)
+        }
+
+        LSP_SendError(client_fd, 0, "unknown method")
+        JSON.Free(parsed)
+    }
+}
+
+// =============================================================================
+// MAIN DAEMON LOOP
+// =============================================================================
+
+SubRoutine.Main {
+    LSPState.schema = LSP_BuildSchema()
+
+    SystemCall(LSPSys.SYS_MKDIR, "/tmp/ailang_cctools", 493, 0, 0, 0)
+
+    fd = PlatformIPC_Listen(LSPConst.SOCK_PATH, LSPConst.BACKLOG)
+    IfCondition LessThan(fd, 0) ThenBlock: {
+        PrintMessage("[cc_ailang_lsp_ipc] listen failed\n")
+        Exit(1)
+    }
+    LSPState.listen_fd = fd
+    PrintMessage("[cc_ailang_lsp_ipc] listening on @assistant/AilangLSP\n")
+
+    WhileLoop EqualTo(LSPState.running, 1) {
+        client_fd = PlatformIPC_Accept(LSPState.listen_fd)
+        IfCondition GreaterEqual(client_fd, 0) ThenBlock: {
+            done = 0
+            WhileLoop EqualTo(done, 0) {
+                req = PlatformIPC_RecvMsg(client_fd)
+                IfCondition EqualTo(req, 0) ThenBlock: { done = 1 }
+                IfCondition NotEqual(req, 0) ThenBlock: {
+                    IfCondition NotEqual(req, -1) ThenBlock: {
+                        LSP_HandleRequest(client_fd, req)
+                        LSP_FreeStr(req)
+                    }
+                }
+            }
+            IfCondition NotEqual(client_fd, LSPState.listen_fd) ThenBlock: {
+                PlatformIPC_Close(client_fd)
+            }
+        }
+    }
+    PlatformIPC_Close(LSPState.listen_fd)
+    Exit(0)
+}
+
+RunTask(Main)

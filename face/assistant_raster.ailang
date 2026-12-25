@@ -1,0 +1,122 @@
+// Raster the Assistant pose SVGs with Library.SVG.
+// Writes one PPM per pose. Empty pixels stay black so the desk view
+// can treat 0,0,0 as transparent.
+//
+// Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering.
+
+LibraryImport.Arena
+LibraryImport.SVG
+LibraryImport.Display.Render.VIF
+LibraryImport.Display.Render.DSurfaceTypes
+LibraryImport.Display.Render.DSurface
+
+Function.DebugLog_Push {
+    Input: tag: Address
+    Input: n: Integer
+    Output: Integer
+    Body: { ReturnValue(0) }
+}
+
+Function.AR_WritePPM {
+    Input: surf: Integer
+    Input: path: Address
+    Output: Integer
+    Body: {
+        w = Surface_GetWidth(surf)
+        h = Surface_GetHeight(surf)
+        data = Surface_GetData(surf)
+        pitch = Surface_GetPitch(surf)
+        fd = SystemCall(2, path, 577, 420)
+        IfCondition LessThan(fd, 0) ThenBlock: { ReturnValue(0) }
+        hdr = Allocate(64)
+        // P6\n320 360\n255\n  — this tool only writes the 320x360 poses.
+        WRMEM_8(hdr, 0, 80)
+        WRMEM_8(hdr, 1, 54)
+        WRMEM_8(hdr, 2, 10)
+        WRMEM_8(hdr, 3, 51)
+        WRMEM_8(hdr, 4, 50)
+        WRMEM_8(hdr, 5, 48)
+        WRMEM_8(hdr, 6, 32)
+        WRMEM_8(hdr, 7, 51)
+        WRMEM_8(hdr, 8, 54)
+        WRMEM_8(hdr, 9, 48)
+        WRMEM_8(hdr, 10, 10)
+        WRMEM_8(hdr, 11, 50)
+        WRMEM_8(hdr, 12, 53)
+        WRMEM_8(hdr, 13, 53)
+        WRMEM_8(hdr, 14, 10)
+        SystemCall(1, fd, hdr, 15)
+        Deallocate(hdr, 64)
+        row = Allocate(Multiply(w, 3))
+        y = 0
+        WhileLoop LessThan(y, h) {
+            x = 0
+            WhileLoop LessThan(x, w) {
+                off = Add(Multiply(y, pitch), Multiply(x, 4))
+                px = RDMEM_32(data, off)
+                o = Multiply(x, 3)
+                WRMEM_8(row, o, BitwiseAnd(ShiftRight(px, 16), 255))
+                WRMEM_8(row, Add(o, 1), BitwiseAnd(ShiftRight(px, 8), 255))
+                WRMEM_8(row, Add(o, 2), BitwiseAnd(px, 255))
+                x = Add(x, 1)
+            }
+            SystemCall(1, fd, row, Multiply(w, 3))
+            y = Add(y, 1)
+        }
+        Deallocate(row, Multiply(w, 3))
+        SystemCall(3, fd, 0, 0)
+        nz = 0
+        y = 0
+        WhileLoop LessThan(y, h) {
+            x = 0
+            WhileLoop LessThan(x, w) {
+                off = Add(Multiply(y, pitch), Multiply(x, 4))
+                px = RDMEM_32(data, off)
+                IfCondition NotEqual(BitwiseAnd(px, 16777215), 0) ThenBlock: {
+                    nz = Add(nz, 1)
+                }
+                x = Add(x, 1)
+            }
+            y = Add(y, 1)
+        }
+        PrintMessage(path)
+        PrintMessage(" ink ")
+        PrintNumber(nz)
+        PrintMessage("\n")
+        ReturnValue(nz)
+    }
+}
+
+Function.AR_One {
+    Input: src: Address
+    Input: dst: Address
+    Output: Integer
+    Body: {
+        surf = SVG_RasterFile(src, 320, 360)
+        IfCondition EqualTo(surf, 0) ThenBlock: {
+            PrintMessage("raster failed ")
+            PrintMessage(src)
+            PrintMessage("\n")
+            ReturnValue(0)
+        }
+        n = AR_WritePPM(surf, dst)
+        ReturnValue(n)
+    }
+}
+
+SubRoutine.Main {
+    Arena_Init()
+    // The edge buffer lives in VIF. SVG_RasterFile faults without it.
+    VIF_Init()
+    SVG_Init()
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/idle.svg", "/tmp/assistant-poses/idle.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/listening.svg", "/tmp/assistant-poses/listening.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/thinking.svg", "/tmp/assistant-poses/thinking.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/speaking.svg", "/tmp/assistant-poses/speaking.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/pointing.svg", "/tmp/assistant-poses/pointing.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/success.svg", "/tmp/assistant-poses/success.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/sleeping.svg", "/tmp/assistant-poses/sleeping.ppm")
+    AR_One("/home/bob/Downloads/Kanso_Assistant_Assets/poses/error.svg", "/tmp/assistant-poses/error.ppm")
+    SystemCall(60, 0)
+}
+RunTask(Main)

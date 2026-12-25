@@ -1,0 +1,33 @@
+{
+  "name": "Inception",
+  "backend": "openai",
+  "base_url": "https://api.inceptionlabs.ai/v1",
+  "api_path": "/chat/completions",
+  "models_endpoint": "/models",
+  "auth": "bearer",
+  "key_env": "INCEPTION_API_KEY",
+  "key_hint": "inception",
+  "tier": 2,
+  "models": [
+    {
+      "id": "mercury-3",
+      "display": "Mercury 3"
+    },
+    {
+      "id": "mercury-2.5",
+      "display": "Mercury 2.5"
+    },
+    {
+      "id": "mercury-edit-2",
+      "display": "Mercury Edit 2"
+    },
+    {
+      "id": "mercury-2",
+      "display": "Mercury 2"
+    }
+  ],
+  "default_model": "mercury-3",
+  "source": "catalog",
+  "fetched_at": "2026-11-06T01:26:24Z",
+  "note": "no INCEPTION_API_KEY set \u2014 models.dev catalog"
+}
