@@ -28,6 +28,12 @@ static const char *k_err =
 	"{\"error\":{\"message\":\"no upstream configured\",\"type\":\"assistant_upstream\"}}";
 static const char *k_system_default =
 	"You are Assistant, a desk character on Kanso. Answer in one or two short sentences.";
+/* A tool call has to carry the file. The sentence after the tool
+ * stays short. 32k is the write budget; a full prompt shrinks it so
+ * prompt + completion still fits the window. */
+static const int k_desk_tool_tokens = 32768;
+static const int k_desk_reply_tokens = 800;
+static const int k_desk_file_bytes = 128 * 1024;
 
 struct cfg {
 	char upstream[512];
@@ -510,13 +516,45 @@ build_messages(const char *messages, const char *system)
 	return out;
 }
 
+/* deepseek-flash is a 128k window. A local SmolLM is much smaller.
+ * max_tokens is a ceiling the server adds to the prompt, so a 32k
+ * write on top of a long desk thread would be rejected. */
+static int
+desk_out_cap(const char *messages, int window, int want)
+{
+	size_t prompt = messages != NULL ? (strlen(messages) + 3) / 4 : 0;
+	int room;
+	if (window < 4096)
+		window = 4096;
+	if (prompt + 2048 >= (size_t)window)
+		return 256;
+	room = (int)((size_t)window - prompt - 2048);
+	if (room > want)
+		room = want;
+	if (room < 256)
+		room = 256;
+	return room;
+}
+
+static int
+desk_window(const struct cfg *c)
+{
+	if (c != NULL && (strstr(c->upstream, "127.0.0.1") != NULL
+		|| strstr(c->upstream, "localhost") != NULL
+		|| strstr(c->model, "smollm") != NULL))
+		return 8192;
+	return 131072;
+}
+
 static char *
 build_request(const char *messages, const char *model, const char *tools,
-	int desk, int deepseek)
+	int desk, int deepseek, int window)
 {
 	char *em;
 	char *out;
 	size_t cap;
+	int tool_cap = desk_out_cap(messages, window, k_desk_tool_tokens);
+	int reply_cap = desk_out_cap(messages, window, k_desk_reply_tokens);
 	const char *use_model = (model != NULL && model[0] != '\0') ? model : "smollm2:135m";
 	em = json_escape(use_model);
 	if (em == NULL)
@@ -527,30 +565,31 @@ build_request(const char *messages, const char *model, const char *tools,
 		free(em);
 		return NULL;
 	}
-	/* Desk replies stay bounded. deepseek-flash otherwise thinks at
-	 * high effort and can run for a minute with no reply text.
-	 * Other upstreams do not get the thinking field. */
+	/* A spoken desk reply stays short. A tool call carries the file.
+	 * deepseek-flash otherwise thinks at high effort and can run for
+	 * a minute with no reply text. Other upstreams do not get the
+	 * thinking field. */
 	if (desk && deepseek && tools != NULL && tools[0] != '\0') {
 		snprintf(out, cap,
 			"{\"model\":\"%s\",\"stream\":false,"
-			"\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":800,"
+			"\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":%d,"
 			"\"messages\":%s,\"tools\":%s}",
-			em, messages, tools);
+			em, tool_cap, messages, tools);
 	} else if (desk && tools != NULL && tools[0] != '\0') {
 		snprintf(out, cap,
-			"{\"model\":\"%s\",\"stream\":false,\"max_tokens\":800,"
+			"{\"model\":\"%s\",\"stream\":false,\"max_tokens\":%d,"
 			"\"messages\":%s,\"tools\":%s}",
-			em, messages, tools);
+			em, tool_cap, messages, tools);
 	} else if (desk && deepseek) {
 		snprintf(out, cap,
 			"{\"model\":\"%s\",\"stream\":false,"
-			"\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":800,"
+			"\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":%d,"
 			"\"messages\":%s}",
-			em, messages);
+			em, reply_cap, messages);
 	} else if (desk) {
 		snprintf(out, cap,
-			"{\"model\":\"%s\",\"stream\":false,\"max_tokens\":800,\"messages\":%s}",
-			em, messages);
+			"{\"model\":\"%s\",\"stream\":false,\"max_tokens\":%d,\"messages\":%s}",
+			em, reply_cap, messages);
 	} else if (tools != NULL && tools[0] != '\0' && strcmp(tools, "[]") != 0) {
 		snprintf(out, cap,
 			"{\"model\":\"%s\",\"stream\":false,\"messages\":%s,\"tools\":%s}",
@@ -598,7 +637,9 @@ call_upstream(const struct cfg *c, const char *body, long *code)
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Assistant/1.0");
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+	/* A 32k-token file is more than a short reply. The ceiling is
+	 * only the wait; a short line still returns as soon as it is done. */
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 240L);
 	curl_easy_setopt(curl, CURLOPT_POST, 1L);
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
@@ -821,7 +862,7 @@ static const char *k_desk_prompt =
 	"Read reads a file. Find looks for a file by name in the home directory. "
 	"Launch starts a program by its file name. Open opens a file in StyledEdit. "
 	"Use a tool when the job needs it, then say what you did and the path. "
-	"A whole application, a long project, or anything past a small file is too big. Say so and offer a starting point. "
+	"A whole application or a long project is too big. One file is fine. Say so and offer a starting point. "
 	"If you still cannot tell, ask one short follow-up.";
 
 static char *
@@ -1287,9 +1328,9 @@ desk_write(const char *home, const char *path, const char *content)
 	size_t n;
 	if (home == NULL || home[0] != '/' || path == NULL || path[0] == '\0')
 		return strdup("missing path");
-	if (content == NULL)
+	if (content == NULL || content[0] == '\0')
 		return strdup("missing content");
-	if (strlen(content) > 48 * 1024)
+	if (strlen(content) > (size_t)k_desk_file_bytes)
 		return strdup("too big for a desk file");
 	if (strstr(path, "..") != NULL)
 		return strdup("path is not allowed");
@@ -1579,6 +1620,28 @@ desk_exec(const char *home, const char *name, const char *obj)
 	}
 }
 
+/* A token cap that lands inside a tool call leaves finish_reason
+ * length. The arguments are then a partial JSON string, and Write
+ * would save nothing. */
+static int
+desk_cut_off(const char *resp)
+{
+	const char *p;
+	if (resp == NULL)
+		return 0;
+	p = resp;
+	while ((p = strstr(p, "\"finish_reason\"")) != NULL) {
+		const char *q = json_skip_ws(p + 15);
+		if (*q == ':') {
+			q = json_skip_ws(q + 1);
+			if (strncmp(q, "\"length\"", 8) == 0)
+				return 1;
+		}
+		p += 15;
+	}
+	return 0;
+}
+
 static char *
 desk_run_calls(const char *home, const char *resp)
 {
@@ -1744,7 +1807,9 @@ handle_chat(int fd, const char *req, const char *settings, const char *session, 
 		memset(c.key, 0, sizeof c.key);
 		return;
 	}
-	body = build_request(msgs, c.model, desk ? k_desk_tools : tools, desk, desk && deepseek);
+	{
+		int window = desk_window(&c);
+	body = build_request(msgs, c.model, desk ? k_desk_tools : tools, desk, desk && deepseek, window);
 	resp = body != NULL ? call_upstream(&c, body, &code) : NULL;
 	content = (resp != NULL && code >= 200 && code < 300) ? reply_content(resp) : NULL;
 	if (desk) {
@@ -1752,15 +1817,20 @@ handle_chat(int fd, const char *req, const char *settings, const char *session, 
 		for (round = 0; round < 4; round++) {
 			char *ran;
 			char *msgs2;
+			int cut;
 			if ((content == NULL || content[0] == '\0') && round == 0 && deepseek
 				&& (resp == NULL || strstr(resp, "\"tool_calls\"") == NULL)) {
-				char *body2 = build_request(msgs, c.model, k_desk_tools, 1, 0);
+				char *body2 = build_request(msgs, c.model, k_desk_tools, 1, 0, window);
 				free(resp);
 				resp = body2 != NULL ? call_upstream(&c, body2, &code) : NULL;
 				free(body2);
 				content = (resp != NULL && code >= 200 && code < 300) ? reply_content(resp) : NULL;
 			}
-			ran = desk_run_calls(home, resp);
+			cut = desk_cut_off(resp);
+			if (cut && resp != NULL && strstr(resp, "\"tool_calls\"") != NULL)
+				ran = strdup("the tool call was cut off before it finished. Say the file is too big and offer a starting point.");
+			else
+				ran = desk_run_calls(home, resp);
 			if (ran == NULL)
 				break;
 			msgs2 = desk_with_search(msgs, ran);
@@ -1769,7 +1839,7 @@ handle_chat(int fd, const char *req, const char *settings, const char *session, 
 				break;
 			{
 				char *body2 = build_request(msgs2, c.model,
-					round < 3 ? k_desk_tools : NULL, 1, deepseek);
+					(!cut && round < 3) ? k_desk_tools : NULL, 1, deepseek, window);
 				char *resp2 = body2 != NULL ? call_upstream(&c, body2, &code) : NULL;
 				free(body2);
 				free(msgs);
@@ -1785,11 +1855,12 @@ handle_chat(int fd, const char *req, const char *settings, const char *session, 
 			}
 		}
 	} else if (content == NULL) {
-		char *body2 = build_request(msgs, c.model, NULL, 0, 0);
+		char *body2 = build_request(msgs, c.model, NULL, 0, 0, window);
 		free(resp);
 		resp = body2 != NULL ? call_upstream(&c, body2, &code) : NULL;
 		free(body2);
 		content = (resp != NULL && code >= 200 && code < 300) ? reply_content(resp) : NULL;
+	}
 	}
 	free(body);
 	free(msgs);

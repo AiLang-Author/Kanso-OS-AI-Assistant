@@ -15,8 +15,11 @@
 #include <Path.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <Font.h>
 #include <String.h>
+#include <ScrollView.h>
 #include <TextControl.h>
+#include <TextView.h>
 #include <Window.h>
 
 #include <arpa/inet.h>
@@ -39,6 +42,7 @@
 static const char *kSignature = "application/x-vnd.Kanso-Assistant";
 static const uint32 kAsk = 'ask ';
 static const uint32 kReply = 'rply';
+static const uint32 kSettings = 'setg';
 
 enum {
 	POSE_IDLE = 0,
@@ -620,6 +624,26 @@ open_thread(void *data)
 	return 0;
 }
 
+static int32
+settings_thread(void *)
+{
+	const char *args[1];
+	if (be_roster == NULL)
+		return 0;
+	args[0] = "--settings";
+	be_roster->Launch("application/x-vnd.Kanso-AssistantWorkspace", 1, args);
+	return 0;
+}
+
+static void
+open_settings(void)
+{
+	thread_id thread = spawn_thread(settings_thread, "assistant-settings",
+		B_NORMAL_PRIORITY, NULL);
+	if (thread >= 0)
+		resume_thread(thread);
+}
+
 static void
 open_in_browser(const char *url)
 {
@@ -635,6 +659,50 @@ open_in_browser(const char *url)
 		return;
 	}
 	resume_thread(thread);
+}
+
+
+/* Byte offset of a raw http(s) address. Trailing punctuation stays out
+ * of the address that gets opened. */
+static bool
+url_at(const char *text, int32 offset, int32 *startOut, int32 *endOut)
+{
+	const char *p;
+	if (text == NULL || offset < 0)
+		return false;
+	p = text;
+	while (*p != '\0') {
+		const char *http = strstr(p, "http://");
+		const char *https = strstr(p, "https://");
+		const char *at = http;
+		const char *tok;
+		const char *urlEnd;
+		int32 start;
+		int32 end;
+		if (https != NULL && (at == NULL || https < at))
+			at = https;
+		if (at == NULL)
+			return false;
+		tok = at;
+		while (*tok != '\0' && !isspace((unsigned char)*tok))
+			tok++;
+		urlEnd = tok;
+		while (urlEnd > at && strchr(".,;:)]}\"", urlEnd[-1]) != NULL)
+			urlEnd--;
+		start = (int32)(at - text);
+		end = (int32)(urlEnd - text);
+		if (offset >= start && offset < end) {
+			if (startOut != NULL)
+				*startOut = start;
+			if (endOut != NULL)
+				*endOut = end;
+			return end > start + 8;
+		}
+		if (tok == p)
+			return false;
+		p = tok;
+	}
+	return false;
 }
 
 
@@ -689,6 +757,66 @@ public:
 
 private:
 	BString fUrl;
+};
+
+
+/* The reply lives here so a drag selects it and Alt-C copies it.
+ * A click that does not drag still opens a raw URL. */
+class BubbleText : public BTextView {
+public:
+	BubbleText(BRect frame, const char *name, BRect textRect, uint32 resize)
+		: BTextView(frame, name, textRect, resize),
+		  fPress(0, 0),
+		  fLinkClick(false)
+	{
+		SetViewColor(255, 255, 255);
+		SetStylable(true);
+		MakeEditable(false);
+		MakeSelectable(true);
+		SetWordWrap(true);
+	}
+
+	void MouseDown(BPoint where) override
+	{
+		BMessage *msg = Window() != NULL ? Window()->CurrentMessage() : NULL;
+		int32 buttons = msg != NULL ? msg->GetInt32("buttons", 0) : 0;
+		fPress = where;
+		fLinkClick = (buttons & B_PRIMARY_MOUSE_BUTTON) != 0
+			&& (buttons & B_SECONDARY_MOUSE_BUTTON) == 0;
+		BTextView::MouseDown(where);
+	}
+
+	void MouseUp(BPoint where) override
+	{
+		int32 start = 0;
+		int32 end = 0;
+		int32 at;
+		int32 urlStart = 0;
+		int32 urlEnd = 0;
+		char url[480];
+		BTextView::MouseUp(where);
+		if (!fLinkClick)
+			return;
+		fLinkClick = false;
+		if (where.x - fPress.x > 3 || fPress.x - where.x > 3
+			|| where.y - fPress.y > 3 || fPress.y - where.y > 3)
+			return;
+		GetSelection(&start, &end);
+		if (start != end)
+			return;
+		at = OffsetAt(where);
+		if (!url_at(Text(), at, &urlStart, &urlEnd))
+			return;
+		if (urlEnd <= urlStart || urlEnd - urlStart >= (int32)sizeof url)
+			return;
+		memcpy(url, Text() + urlStart, (size_t)(urlEnd - urlStart));
+		url[urlEnd - urlStart] = '\0';
+		open_in_browser(url);
+	}
+
+private:
+	BPoint fPress;
+	bool fLinkClick;
 };
 
 
@@ -749,35 +877,69 @@ public:
 		float scale = 1.0f;
 		if (archive->FindFloat("scale", &scale) == B_OK)
 			_SetScale(scale);
+		if (archive->FindFloat("card_w", &fCardW) != B_OK)
+			fCardW = 0;
+		if (archive->FindFloat("card_h", &fCardH) != B_OK)
+			fCardH = 0;
 		_InitCommon();
+		/* The card has to exist before Tracker adds this view.
+		 * AddChild of the scroll view from AttachedToWindow runs
+		 * inside PoseView::AddChild and segfaults the desktop thread. */
+		if (!fTray) {
+			_EnsurePads();
+			_EnsureReader();
+			_EnsureSettings();
+			_PlaceCard();
+			_PlaceReader();
+		}
 	}
 
 	static BArchivable *Instantiate(BMessage *archive);
 
 	status_t Archive(BMessage *data, bool deep) const override
 	{
-		/* Pads are rebuilt on attach. Archiving them makes a zombie
-		 * when the add-on symbol is missed. */
+		/* Pads and the reader are rebuilt on attach. Archiving them
+		 * makes a zombie when the add-on symbol is missed. */
 		AssistantView *self = const_cast<AssistantView *>(this);
 		LinkPad *held[4];
 		int n = 0;
 		int i;
 		status_t status;
+		bool heldScroll = false;
 		for (i = 0; i < 4; i++) {
 			if (fPad[i] != NULL && fPad[i]->Parent() == this) {
 				self->RemoveChild(fPad[i]);
 				held[n++] = fPad[i];
 			}
 		}
+		if (fScroll != NULL && fScroll->Parent() == this) {
+			self->RemoveChild(fScroll);
+			heldScroll = true;
+		}
+		/* The settings button is rebuilt with the card. Archiving it
+		 * would add a second one the next time the shelf loads. */
+		bool heldSettings = false;
+		if (fSettings != NULL && fSettings->Parent() == this) {
+			self->RemoveChild(fSettings);
+			heldSettings = true;
+		}
 		status = BView::Archive(data, deep);
 		for (i = 0; i < n; i++)
 			self->AddChild(held[i]);
+		if (heldScroll)
+			self->AddChild(fScroll);
+		if (heldSettings)
+			self->AddChild(fSettings);
 		if (status == B_OK)
 			status = data->AddString("add_on", kSignature);
 		if (status == B_OK)
 			status = data->AddBool("tray", fTray);
 		if (status == B_OK)
 			status = data->AddFloat("scale", fScale);
+		if (status == B_OK)
+			status = data->AddFloat("card_w", fCardW);
+		if (status == B_OK)
+			status = data->AddFloat("card_h", fCardH);
 		return status;
 	}
 
@@ -830,16 +992,13 @@ public:
 	/* Sizes the view so the bubble fits the current reply. */
 	void LayoutBubble(float *outW, float *outH)
 	{
-		float right, bottom;
-		_PlaceBubble();
-		right = fBodyLeft + fBodyW + 10;
-		bottom = fBodyTop + fBodyH + 8;
-		if (right < _FigW())
-			right = _FigW();
-		if (bottom < _FigH())
-			bottom = _FigH();
-		*outW = right;
-		*outH = bottom;
+		_PlaceCard();
+		*outW = fCard.right + 10;
+		*outH = fCard.bottom + 8;
+		if (*outW < _FigW())
+			*outW = _FigW();
+		if (*outH < _FigH())
+			*outH = _FigH();
 	}
 
 	void Draw(BRect) override
@@ -869,7 +1028,7 @@ public:
 			SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 			DrawBitmap(bmp, dest);
 		}
-		_DrawBubble();
+		_DrawCard();
 	}
 
 	void Pulse() override
@@ -885,6 +1044,9 @@ public:
 			break;
 		case kAsk:
 			ask();
+			break;
+		case kSettings:
+			open_settings();
 			break;
 		case 'lay ':
 			_Layout();
@@ -907,6 +1069,13 @@ public:
 		BPoint anchor, origin, now;
 		if (fTray) {
 			open_chat(Window());
+			return;
+		}
+		if (fCard.Contains(where)) {
+			bool doW = false;
+			bool doH = false;
+			if (_HitResize(where, &doW, &doH))
+				_DragResize(where, doW, doH);
 			return;
 		}
 		if (_OpenHit(where))
@@ -943,8 +1112,10 @@ public:
 			SetFlags(Flags() | B_TRANSPARENT_BACKGROUND | B_WILL_DRAW);
 		load_client_conf(kClientDefault);
 		load_client_conf(kClientConf);
-		if (fHosted && Parent() != NULL)
+		if (fHosted && Parent() != NULL) {
 			Parent()->SetViewColor(B_TRANSPARENT_COLOR);
+			Parent()->SetFlags(Parent()->Flags() | B_TRANSPARENT_BACKGROUND);
+		}
 		if (fInput == NULL)
 			fInput = dynamic_cast<BTextControl *>(FindView("ask"));
 		if (fDragger == NULL)
@@ -954,6 +1125,7 @@ public:
 			fInput->SetDivider(0);
 		}
 		_EnsurePads();
+		_EnsureReader();
 		if (!fTray && fRunner == NULL) {
 			BMessage tick('tick');
 			fRunner = new BMessageRunner(BMessenger(this), &tick, 33333);
@@ -961,7 +1133,14 @@ public:
 		ensure_face();
 		if (!fTray && !fFromArchive)
 			SetPose(POSE_IDLE);
-		_Layout();
+		/* A hosted window can resize now. On the shelf, PoseView is
+		 * still inside AddChild, so the resize waits for 'lay '. */
+		if (fHosted)
+			_Layout();
+		else if (!fTray && Window() != NULL) {
+			_ShowText();
+			Window()->PostMessage('lay ', this);
+		}
 	}
 
 	void AllAttached() override
@@ -1022,11 +1201,17 @@ private:
 	int fBmpH = 360;
 	BMessageRunner *fRunner = NULL;
 	BTextControl *fInput = NULL;
+	BButton *fSettings = NULL;
 	BView *fDragger = NULL;
 	bool fHosted = false;
 	bool fBusy = false;
 	bool fFromArchive = false;
 	float fScale = 1.0f;
+	float fCardW = 0;
+	float fCardH = 0;
+	BRect fCard;
+	BubbleText *fReader = NULL;
+	BScrollView *fScroll = NULL;
 
 	float _FigW() const
 	{
@@ -1166,46 +1351,193 @@ private:
 		fBodyH = bodyH;
 	}
 
-	void _DrawBubble()
+	void _EnsureReader()
 	{
-		BRect body;
-		float ty, y;
-		int i;
-		_PlaceBubble();
-		/* Same padding _Layout() allocates. A larger test here retriggers
-		 * layout on every frame and the ask field never keeps focus. */
-		float roomH = Bounds().Height();
-		if (fInput != NULL)
-			roomH = fInput->Frame().top - 8;
-		if (fBodyLeft + fBodyW + 10 > Bounds().Width() + 1
-			|| fBodyTop + fBodyH + 8 > roomH + 1) {
-			if (Window() != NULL)
-				Window()->PostMessage('lay ', this);
+		BRect textFrame(0, 0, 248, 120);
+		BRect textRect(4, 2, 244, 118);
+		if (fTray || fReader != NULL)
+			return;
+		fReader = new BubbleText(textFrame, "reply", textRect, B_FOLLOW_ALL);
+		fScroll = new BScrollView("reply-scroll", fReader, B_FOLLOW_NONE, 0,
+			false, true, B_PLAIN_BORDER);
+		fScroll->SetViewColor(255, 255, 255);
+		AddChild(fScroll);
+	}
+
+	/* Default card sits beside the figure. A drag on the corner stores
+	 * the size; a new reply does not grow it. */
+	void _PlaceCard()
+	{
+		if (fCardW < 180)
+			fCardW = 300;
+		if (fCardH < 96)
+			fCardH = 188;
+		if (fCardW > 640)
+			fCardW = 640;
+		if (fCardH > 640)
+			fCardH = 640;
+		fCard.Set(_FigW() + 12, 8, _FigW() + 12 + fCardW, 8 + fCardH);
+		fBodyLeft = fCard.left;
+		fBodyTop = fCard.top;
+		fBodyW = fCard.Width();
+		fBodyH = fCard.Height();
+	}
+
+	void _PlaceReader()
+	{
+		BRect inner;
+		if (fScroll == NULL)
+			return;
+		inner.Set(fCard.left + 5, fCard.top + 5, fCard.right - 5,
+			fCard.bottom - 18);
+		if (inner.Width() < 40)
+			inner.right = inner.left + 40;
+		if (inner.Height() < 40)
+			inner.bottom = inner.top + 40;
+		fScroll->MoveTo(inner.LeftTop());
+		/* ResizeBy does not move children until the view has a window,
+		 * so a resize here leaves the bar at its birth place. */
+		if (fScroll->Window() == NULL)
+			return;
+		if (fScroll->Bounds().Width() > inner.Width() - 0.5f
+			&& fScroll->Bounds().Width() < inner.Width() + 0.5f
+			&& fScroll->Bounds().Height() > inner.Height() - 0.5f
+			&& fScroll->Bounds().Height() < inner.Height() + 0.5f)
+			return;
+		fScroll->ResizeTo(inner.Width(), inner.Height());
+	}
+
+	bool _HitResize(BPoint where, bool *doW, bool *doH) const
+	{
+		BRect bottom(fCard.left, fCard.bottom - 16, fCard.right, fCard.bottom);
+		BRect corner(fCard.right - 18, fCard.bottom - 16, fCard.right,
+			fCard.bottom);
+		if (!fCard.Contains(where) || doW == NULL || doH == NULL)
+			return false;
+		if (corner.Contains(where)) {
+			*doW = true;
+			*doH = true;
+			return true;
 		}
+		if (bottom.Contains(where)) {
+			*doW = false;
+			*doH = true;
+			return true;
+		}
+		return false;
+	}
+
+	void _DragResize(BPoint where, bool doW, bool doH)
+	{
+		float startW = fCardW;
+		float startH = fCardH;
+		BPoint anchor = where;
+		uint32 buttons = B_PRIMARY_MOUSE_BUTTON;
+		while ((buttons & B_PRIMARY_MOUSE_BUTTON) != 0) {
+			BPoint local;
+			uint32 held = 0;
+			float w = startW;
+			float h = startH;
+			GetMouse(&local, &held, false);
+			buttons = held;
+			if (doW)
+				w = startW + (local.x - anchor.x);
+			if (doH)
+				h = startH + (local.y - anchor.y);
+			if (w < 180)
+				w = 180;
+			if (w > 640)
+				w = 640;
+			if (h < 96)
+				h = 96;
+			if (h > 640)
+				h = 640;
+			if (w > fCardW - 0.5f && w < fCardW + 0.5f
+				&& h > fCardH - 0.5f && h < fCardH + 0.5f)
+				continue;
+			fCardW = w;
+			fCardH = h;
+			_Layout();
+		}
+	}
+
+	void _StyleLinks()
+	{
+		const char *text;
+		const char *p;
+		BFont body(be_plain_font);
+		BFont link(be_plain_font);
+		rgb_color ink = {28, 32, 38, 255};
+		rgb_color blue = {20, 72, 170, 255};
+		int32 n;
+		if (fReader == NULL)
+			return;
+		text = fReader->Text();
+		n = fReader->TextLength();
+		if (text == NULL || n <= 0)
+			return;
+		body.SetSize(12);
+		link.SetSize(12);
+		link.SetFace(B_UNDERSCORE_FACE);
+		fReader->SetFontAndColor(0, n, &body, B_FONT_ALL, &ink);
+		p = text;
+		while (p != NULL && *p != '\0') {
+			const char *http = strstr(p, "http://");
+			const char *https = strstr(p, "https://");
+			const char *at = http;
+			const char *tok;
+			const char *urlEnd;
+			int32 start;
+			int32 end;
+			if (https != NULL && (at == NULL || https < at))
+				at = https;
+			if (at == NULL)
+				break;
+			tok = at;
+			while (*tok != '\0' && !isspace((unsigned char)*tok))
+				tok++;
+			urlEnd = tok;
+			while (urlEnd > at && strchr(".,;:)]}\"", urlEnd[-1]) != NULL)
+				urlEnd--;
+			start = (int32)(at - text);
+			end = (int32)(urlEnd - text);
+			if (end > start + 8)
+				fReader->SetFontAndColor(start, end, &link, B_FONT_FACE, &blue);
+			p = tok;
+		}
+	}
+
+	void _ShowText()
+	{
+		const char *have;
+		if (fReader == NULL)
+			return;
+		if (fBubbleText.Length() == 0)
+			fBubbleText.SetTo("...");
+		have = fReader->Text();
+		if (have != NULL && fBubbleText == have)
+			return;
+		fReader->SetText(fBubbleText.String());
+		_StyleLinks();
+		fReader->ScrollTo(0, 0);
+	}
+
+	void _DrawCard()
+	{
+		float x;
+		float y;
+		if (!fCard.IsValid() || fCard.Width() < 8)
+			return;
+		/* No filled plate. The text view and the ask field are the
+		 * only white pieces, so the desk shows around them. */
 		SetDrawingMode(B_OP_COPY);
-		body.Set(fBodyLeft, fBodyTop, fBodyLeft + fBodyW, fBodyTop + fBodyH);
-		ty = fTailY;
-		if (ty < body.top + 14)
-			ty = body.top + 14;
-		if (ty > body.bottom - 14)
-			ty = body.bottom - 14;
-		SetHighColor(255, 255, 255);
-		FillRoundRect(body, 16, 16);
-		FillTriangle(BPoint(fTailX, fTailY), BPoint(body.left + 1, ty - 9),
-			BPoint(body.left + 1, ty + 9));
 		SetHighColor(36, 44, 54);
-		SetPenSize(2);
-		StrokeRoundRect(body, 16, 16);
-		StrokeLine(BPoint(fTailX, fTailY), BPoint(body.left, ty - 9));
-		StrokeLine(BPoint(fTailX, fTailY), BPoint(body.left, ty + 9));
-		SetHighColor(255, 255, 255);
-		SetPenSize(3);
-		StrokeLine(BPoint(body.left + 2, ty - 7), BPoint(body.left + 2, ty + 7));
 		SetPenSize(1);
-		y = body.top + 10 + fAscent;
-		fHitCount = 0;
-		for (i = 0; i < fLineCount; i++)
-			_WalkLine(fLine[i].String(), body.left + 13, y + i * fLineH, true);
+		x = fCard.right - 12;
+		y = fCard.bottom - 5;
+		StrokeLine(BPoint(x, y), BPoint(x + 8, y));
+		StrokeLine(BPoint(x + 3, y - 3), BPoint(x + 8, y - 3));
+		StrokeLine(BPoint(x + 6, y - 6), BPoint(x + 8, y - 6));
 	}
 
 	void _EnsurePads()
@@ -1224,21 +1556,13 @@ private:
 		}
 	}
 
-	/* Same boxes the underline uses. A same-size reply still has to
-	 * move the pads: _Layout would otherwise return before they move. */
 	void _PlaceLinks()
 	{
-		float y;
 		int i;
 		if (fTray)
 			return;
-		_PlaceBubble();
-		fHitCount = 0;
-		y = fBodyTop + 10 + fAscent;
-		for (i = 0; i < fLineCount; i++)
-			_WalkLine(fLine[i].String(), fBodyLeft + 13, y + i * fLineH, false);
-		/* Pads sit on top of the blue text and hide it. The parent hit
-		 * test opens the full URL, so the pads stay hidden. */
+		/* The reply is a text view now. Pads used to cover the blue
+		 * words, so they stay hidden. */
 		for (i = 0; i < 4; i++) {
 			if (fPad[i] != NULL && !fPad[i]->IsHidden())
 				fPad[i]->Hide();
@@ -1346,6 +1670,16 @@ private:
 		}
 	}
 
+	void _EnsureSettings()
+	{
+		if (fTray || fSettings != NULL)
+			return;
+		fSettings = new BButton(BRect(0, 0, 88, 22), "settings", "Settings",
+			new BMessage(kSettings));
+		fSettings->SetResizingMode(B_FOLLOW_NONE);
+		AddChild(fSettings);
+	}
+
 	void _BuildChildren()
 	{
 		fInput = new BTextControl(BRect(0, 240, 200, 264), "ask", NULL, "",
@@ -1353,22 +1687,18 @@ private:
 		fInput->SetDivider(0);
 		fInput->SetResizingMode(B_FOLLOW_NONE);
 		AddChild(fInput);
+		_EnsureSettings();
 		fDragger = new StayDragger(BRect(0, 0, 7, 7), this);
 		AddChild(fDragger);
 		_EnsurePads();
+		_EnsureReader();
 	}
 
 	void _Touch()
 	{
-		float bottom = _FigH();
-		if (fBodyTop + fBodyH > bottom)
-			bottom = fBodyTop + fBodyH + 4;
-		if (fInput != NULL && fInput->Frame().top > 8
-			&& bottom > fInput->Frame().top - 2)
-			bottom = fInput->Frame().top - 2;
-		if (bottom < 1)
-			bottom = Bounds().bottom;
-		Invalidate(BRect(0, 0, Bounds().right, bottom));
+		/* The card is a child of this view. Redrawing the whole card
+		 * on every face frame would repaint the reply. */
+		Invalidate(BRect(0, 0, _FigW() + 2, _FigH() + 2));
 	}
 
 	void _Tick()
@@ -1383,7 +1713,7 @@ private:
 			char line[24];
 			snprintf(line, sizeof line, "Thinking %c", kSpin[(fTick / 8) & 3]);
 			fBubbleText.SetTo(line);
-			_PlaceLinks();
+			_ShowText();
 			_Touch();
 		}
 		gen = read_gen(&slot);
@@ -1424,38 +1754,57 @@ private:
 
 	void _Layout()
 	{
-		float viewW = 400;
-		float viewH = 260;
+		float viewW;
 		float inputTop, inputW, viewHTotal;
 		if (fTray || fInput == NULL)
 			return;
-		LayoutBubble(&viewW, &viewH);
-		inputTop = viewH + 8;
-		inputW = viewW - 14;
+		_EnsureSettings();
+		_EnsureReader();
+		_PlaceCard();
+		viewW = fCard.right + 10;
+		if (viewW < _FigW() + 8)
+			viewW = _FigW() + 8;
+		inputTop = fCard.bottom + 6;
+		inputW = fCard.Width();
 		if (inputW < 160)
 			inputW = 160;
-		if (viewW < inputW + 14)
-			viewW = inputW + 14;
-		viewHTotal = inputTop + 24;
+		if (fCard.left + inputW + 10 > viewW)
+			viewW = fCard.left + inputW + 10;
+		viewHTotal = inputTop + 56;
+		if (viewHTotal < _FigH())
+			viewHTotal = _FigH();
+		_PlaceReader();
 		if (Frame().Width() > viewW - 1 && Frame().Width() < viewW + 1
 			&& Frame().Height() > viewHTotal - 1
 			&& Frame().Height() < viewHTotal + 1
 			&& fInput->Frame().top > inputTop - 1
-			&& fInput->Frame().top < inputTop + 1) {
+			&& fInput->Frame().top < inputTop + 1
+			&& fInput->Frame().left > fCard.left - 1
+			&& fInput->Frame().left < fCard.left + 1
+			&& fSettings != NULL
+			&& fSettings->Frame().top > inputTop + 27
+			&& fSettings->Frame().top < inputTop + 29) {
+			_ShowText();
 			_PlaceLinks();
 			return;
 		}
 		ResizeTo(viewW, viewHTotal);
-		fInput->MoveTo(0, inputTop);
+		fInput->MoveTo(fCard.left, inputTop);
 		fInput->ResizeTo(inputW, 24);
 		fInput->SetDivider(0);
+		if (fSettings != NULL) {
+			fSettings->MoveTo(fCard.left, inputTop + 28);
+			fSettings->ResizeTo(88, 22);
+		}
 		if (fDragger != NULL)
-			fDragger->MoveTo(viewW - 8, inputTop + 14);
+			fDragger->MoveTo(fCard.left + inputW - 8, inputTop + 14);
 		if (fHosted && Window() != NULL) {
 			Window()->SetSizeLimits(200, 2400, 160, 1600);
 			Window()->ResizeTo(viewW, viewHTotal);
 		}
+		_ShowText();
 		_PlaceLinks();
+		Invalidate();
 	}
 
 	void ask()
