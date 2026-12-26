@@ -1,7 +1,0 @@
-VIF fonts used by the AppDesk chat raster.
-
-- IBMPlexMono-Regular.vif — IBM Plex Mono (SIL Open Font License)
-- DejaVuSans.vif — DejaVu (Bitstream Vera / Arev licenses)
-
-The desk looks for `fonts/IBMPlexMono-Regular.vif` relative to ASSISTANT_ROOT
-(the tree `scripts/launch_assistant.sh` cds into).
